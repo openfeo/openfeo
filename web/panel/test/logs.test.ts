@@ -284,6 +284,25 @@ test('a line that came by both roads is shown once', async () => {
   expect(texts(wrapper).slice(3)).toEqual(['info  admin: login from 192.168.1.142', 'info  link p0 down'])
 })
 
+test('what arrives while a question is on its way is bounded', async () => {
+  const first = later<LogsResponse>()
+  const { wrapper, router } = await page((fake) => {
+    fake.logsNow = () => first.promise
+  })
+  for (let from = 0; from < 2500; from += 250) {
+    router.push('logs', batch(Array.from({ length: 250 }, (_, n) => line(100 + from + n, `line ${String(from + n)}`))))
+  }
+  first.resolve(answer([LINES[3]!]))
+  await flushPromises()
+  const lines = texts(wrapper)
+  expect(lines).toHaveLength(2000)
+  expect(lines[0]).toBe('info  line 500')
+  expect(lines.at(-1)).toBe('info  line 2499')
+  // The answer said that nothing earlier matched, and so it was when the router looked. The
+  // lines that went to keep within the bound are earlier ones all the same: the top says so.
+  expect(wrapper.find('.logs__earlier').text()).toBe('Download has the rest.')
+})
+
 test('Earlier lines fetches the ones before', async () => {
   const { wrapper, router } = await page((fake) => {
     fake.logsNow = (ask) => (ask.beforeSeq === undefined ? answer(LINES, true) : answer([line(30, 'link p0 up'), line(31, 'wan0: up, 203.0.113.100')], false))

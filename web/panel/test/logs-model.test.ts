@@ -16,16 +16,25 @@ const lines = (...seqs: number[]) => seqs.map((seq) => line(seq))
 /** A row's number, or `gap`. */
 const said = (rows: Row[]) => rows.map((row) => (row.kind === 'line' ? Number(row.line.seq) : 'gap'))
 
+/** What arrived while a question was on its way, as the page holds it. */
+const live = (...seqs: number[]) => appended([], lines(...seqs))
+
 test('a line that came by both roads is shown once', () => {
   // The page subscribes first and asks second: what arrives meanwhile may be in the answer too.
-  expect(said(joined(lines(38, 39, 40), lines(39, 40, 41)))).toEqual([38, 39, 40, 41])
-  expect(said(joined(lines(38, 40), lines(41, 43)))).toEqual([38, 40, 41, 43])
+  expect(said(joined(lines(38, 39, 40), live(39, 40, 41)))).toEqual([38, 39, 40, 41])
+  expect(said(joined(lines(38, 40), live(41, 43)))).toEqual([38, 40, 41, 43])
   // Nothing matched when the router looked: whatever came live was written after.
-  expect(said(joined([], lines(41, 42)))).toEqual([41, 42])
+  expect(said(joined([], live(41, 42)))).toEqual([41, 42])
   expect(said(joined(lines(38), []))).toEqual([38])
   expect(joined([], [])).toEqual([])
   // A slow answer and a busy router: the bound holds here too, and the newest are kept.
-  expect(said(joined(lines(1, 2, 3), lines(4, 5), 4))).toEqual([2, 3, 4, 5])
+  expect(said(joined(lines(1, 2, 3), live(4, 5), 4))).toEqual([2, 3, 4, 5])
+  // What arrives meanwhile is itself held within the bound, the newest kept, and the page is
+  // what it would have been had every line been held.
+  const held = appended(appended([], lines(4, 5, 6), 3), lines(7, 8), 3)
+  expect(said(held)).toEqual([6, 7, 8])
+  expect(said(joined(lines(1, 2, 3), held, 3))).toEqual([6, 7, 8])
+  expect(said(joined(lines(5, 6, 7), held, 3))).toEqual([6, 7, 8])
 })
 
 test('lines are appended once, and the oldest go beyond the bound', () => {

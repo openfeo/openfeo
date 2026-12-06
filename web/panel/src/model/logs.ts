@@ -47,13 +47,14 @@ function bounded(rows: Row[], kept: number): Row[] {
 }
 
 /**
- * What to show once the router has answered: its lines, then those that arrived live and are
- * newer. The page subscribes before it asks, so a line may come by both roads, and one that
- * came live is in the answer unless it was written after the router looked.
+ * What to show once the router has answered: its lines, then those that arrived while the
+ * answer was on its way (`live`, held as rows are) and are newer. The page subscribes before
+ * it asks, so a line may come by both roads, and one that came live is in the answer unless
+ * it was written after the router looked.
  */
-export function joined(answer: LogLine[], live: LogLine[], kept = KEPT_LINES): Row[] {
+export function joined(answer: LogLine[], live: Row[], kept = KEPT_LINES): Row[] {
   const last = answer.at(-1)?.seq ?? 0n
-  return bounded([...answer, ...live.filter((line) => line.seq > last)].map(row), kept)
+  return bounded([...answer.map(row), ...live.filter((each) => each.kind === 'line' && each.line.seq > last)], kept)
 }
 
 /** `rows` with `lines` after them: no line twice, and the oldest dropped beyond `kept`. */

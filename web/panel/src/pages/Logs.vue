@@ -73,8 +73,12 @@ const failed = ref(false)
 const following = ref(true)
 /** What arrived while the view was held still. */
 const waiting = shallowRef<Row[]>([])
-/** Lines that arrived while a question was on its way, to be joined to its answer. */
-let pending: LogLine[] | null = null
+/**
+ * The lines that arrived while a question was on its way and that it asks for, to be joined
+ * to its answer. They are held as what waits is, within the same bound: a slow answer from a
+ * busy router does not grow them without end.
+ */
+let pending: Row[] | null = null
 /** Which question is the newest: an answer to an older one is to a filter since changed. */
 let asked = 0
 
@@ -104,8 +108,10 @@ async function ask(): Promise<void> {
       return
     }
     newer({ uptimeMs: answer.uptimeMs, timeUnixMs: answer.timeUnixMs })
-    rows.value = joined(answer.lines, pending.filter(matches))
-    earlier.value = answer.earlier
+    const next = joined(answer.lines, pending)
+    rows.value = next
+    // Lines that went to keep within the bound are earlier lines too, whatever the answer said.
+    earlier.value = answer.earlier || lineCount(next) >= KEPT_LINES
     loaded.value = true
     failed.value = false
   } catch {
@@ -121,14 +127,15 @@ async function ask(): Promise<void> {
 
 function arrived(batch: LogBatch): void {
   newer({ uptimeMs: batch.uptimeMs, timeUnixMs: batch.timeUnixMs })
+  // What is chosen changes only with a new question, so a line is picked as it arrives.
+  const wanted = batch.lines.filter(matches)
   if (pending !== null) {
-    pending.push(...batch.lines)
+    pending = appended(pending, wanted)
     return
   }
   if (!loaded.value) {
     return
   }
-  const wanted = batch.lines.filter(matches)
   if (following.value) {
     show(appended(rows.value, wanted))
   } else {
