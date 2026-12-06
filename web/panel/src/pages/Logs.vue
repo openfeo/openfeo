@@ -159,14 +159,16 @@ function arrived(batch: LogBatch): void {
 }
 
 /**
- * The feed gave lines again, the first numbered `from`. If the last row held (of what waits,
- * or of what is shown when nothing does) is a mark, it was made when a loss was told and
- * before it was known what was lost: it stays only if lines are missing there.
+ * The feed gave lines again, the first numbered `from`. A mark at the end of what is held was
+ * made when a loss was told, before it was known what was lost: it stays only if lines are
+ * missing there. What waits may end in one, and so may what is shown while no line waits
+ * after it (a loss told before Pause, and another after).
  */
 function tookUp(from: bigint): void {
   if (waiting.value.length > 0) {
     waiting.value = settled(waiting.value, from, newest(rows.value))
-  } else {
+  }
+  if (lineCount(waiting.value) === 0) {
     rows.value = settled(rows.value, from)
   }
 }

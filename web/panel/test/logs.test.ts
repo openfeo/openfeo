@@ -492,6 +492,21 @@ test('a loss of lines the page already holds is not marked', async () => {
   await flushPromises()
   await button(wrapper, /^Follow/).trigger('click')
   expect(texts(wrapper).slice(5)).toEqual(['info  link p0 up', 'info  wan0: up, 203.0.113.100'])
+  // The feed is of every line, whatever the page shows: a line the level hides says where the
+  // feed took up again as well as any other.
+  router.lose('logs')
+  router.push('logs', batch([line(46, 'apply links ops=1', LogLevel.DEBUG), line(47, 'link p0 down')]))
+  await flushPromises()
+  expect(texts(wrapper).slice(-2)).toEqual(['info  wan0: up, 203.0.113.100', 'info  link p0 down'])
+  // Two losses with a Pause between them: a mark ends what is shown and another begins what
+  // waits, and the next lines are about both.
+  router.lose('logs')
+  await button(wrapper, 'Pause').trigger('click')
+  router.lose('logs')
+  router.push('logs', batch([line(48, 'link p0 up')]))
+  await flushPromises()
+  await button(wrapper, /^Follow/).trigger('click')
+  expect(texts(wrapper).slice(-2)).toEqual(['info  link p0 down', 'info  link p0 up'])
 })
 
 test('a loss told while a question is on its way does not ask again', async () => {
