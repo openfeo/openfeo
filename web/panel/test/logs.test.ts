@@ -212,6 +212,37 @@ test('typed text is asked for after a pause', async () => {
   expect(router.calls.logs.at(-1)).toEqual({ level: LogLevel.INFO, contains: '', limit: 200 })
 })
 
+test('a text too long for the router to look for is not asked for', async () => {
+  const { wrapper, router } = await page()
+  expect(wrapper.find('.logs__long').exists()).toBe(false)
+  expect(box(wrapper).attributes('aria-invalid')).toBeUndefined()
+  // The router takes 256 bytes; one more and it would refuse, with nothing to try again.
+  await box(wrapper).setValue('a'.repeat(257))
+  expect(wrapper.find('.logs__long').text()).toBe('That is too long to look for: the router takes at most 256 bytes of text.')
+  expect(box(wrapper).attributes('aria-invalid')).toBe('true')
+  vi.advanceTimersByTime(300)
+  await flushPromises()
+  expect(router.calls.logs).toHaveLength(1)
+  expect(wrapper.find('.logs__failed').exists()).toBe(false)
+  // The view is still the one last asked for: a line that arrives is matched by that text.
+  router.push('logs', batch([line(43, 'link p0 down')]))
+  await flushPromises()
+  expect(texts(wrapper).at(-1)).toBe('info  link p0 down')
+  // Bytes are counted, not letters.
+  await box(wrapper).setValue('é'.repeat(129))
+  vi.advanceTimersByTime(300)
+  await flushPromises()
+  expect(wrapper.find('.logs__long').exists()).toBe(true)
+  expect(router.calls.logs).toHaveLength(1)
+  // At the limit it is asked for, and nothing is said.
+  await box(wrapper).setValue('é'.repeat(128))
+  expect(wrapper.find('.logs__long').exists()).toBe(false)
+  expect(box(wrapper).attributes('aria-invalid')).toBeUndefined()
+  vi.advanceTimersByTime(300)
+  await flushPromises()
+  expect(router.calls.logs.at(-1)).toEqual({ level: LogLevel.INFO, contains: 'é'.repeat(128), limit: 200 })
+})
+
 test('an answer to a filter since changed is dropped', async () => {
   const { wrapper, router } = await page()
   const initial = texts(wrapper)

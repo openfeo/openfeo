@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 <!-- Copyright (C) 2026 Andrew Newton -->
 <script setup lang="ts">
-import { LogLevel, logMatches, type LogBatch, type LogLine, type Subscription } from '@openfeo/client'
+import { LOG_TEXT_BYTES, LogLevel, logMatches, logTextFits, type LogBatch, type LogLine, type Subscription } from '@openfeo/client'
 import { OfoBanner, OfoButton, OfoCode, OfoInput, OfoPageHeader, OfoSegmented, OfoSkeleton } from '@openfeo/ui'
 import { computed, inject, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 
@@ -53,6 +53,8 @@ const level = ref<LogLevel>(LogLevel.INFO)
 const typed = ref('')
 /** The text the router was last asked for: the box's, once the typing paused. */
 const text = ref('')
+/** What is in the box is more than the router looks for. It is not asked for: the view stays the one last asked for. */
+const tooLong = computed(() => !logTextFits(typed.value.trim()))
 
 const matches = (line: LogLine): boolean => logMatches(line, level.value, text.value)
 
@@ -170,7 +172,7 @@ watch(typed, () => {
   clearTimeout(typing)
   typing = setTimeout(() => {
     const next = typed.value.trim()
-    if (next !== text.value) {
+    if (next !== text.value && logTextFits(next)) {
       text.value = next
       void ask()
     }
@@ -280,13 +282,16 @@ onBeforeUnmount(() => {
     <div class="logs__tools">
       <span class="logs__show ofo-muted" aria-hidden="true">Show</span>
       <OfoSegmented label="Show" :options="LEVELS" :model-value="String(level)" @update:model-value="chose" />
-      <OfoInput v-model="typed" class="logs__filter" placeholder="Filter by text" aria-label="Filter the log by text" />
+      <OfoInput v-model="typed" class="logs__filter" placeholder="Filter by text" aria-label="Filter the log by text" :invalid="tooLong" />
       <span class="logs__actions">
         <OfoButton v-if="following" size="sm" @click="following = false">Pause</OfoButton>
         <OfoButton v-else size="sm" @click="follow">{{ held === 0 ? 'Follow' : `Follow (${held} new)` }}</OfoButton>
         <OfoButton size="sm" :disabled="downloading" @click="download">{{ downloading ? 'Downloading…' : 'Download' }}</OfoButton>
       </span>
     </div>
+    <OfoBanner v-if="tooLong" class="logs__long" tone="warn">
+      That is too long to look for: the router takes at most {{ LOG_TEXT_BYTES }} bytes of text.
+    </OfoBanner>
     <OfoBanner v-if="failed" class="logs__failed" tone="warn">
       The log could not be read from the router.
       <OfoButton size="sm" variant="ghost" @click="ask">Try again</OfoButton>
