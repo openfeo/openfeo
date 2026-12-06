@@ -142,6 +142,16 @@ export function resumed(shown: Row[], waiting: Row[], kept = KEPT_LINES): Row[] 
   return after.length === 0 ? shown : bounded([...shown, ...placed(after, last)], kept)
 }
 
+/**
+ * Lines went to make room when `after` took the place of `before` on the page: the page is
+ * full, and its oldest line is not the one it was. A page with no line of its own that is full
+ * at once counts, for what waited to go on it was cut before it was shown; when exactly as
+ * many waited as the page keeps none was, and from here that looks the same.
+ */
+export function wentOffTop(before: Row[], after: Row[], kept = KEPT_LINES): boolean {
+  return lineCount(after) >= kept && earlierThan(after) !== earlierThan(before)
+}
+
 /** `rows` with `lines` before them: the ones older than the oldest shown, and no line twice. */
 export function preceded(rows: Row[], lines: LogLine[]): Row[] {
   const oldest = earlierThan(rows)

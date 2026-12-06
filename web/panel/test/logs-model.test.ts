@@ -8,7 +8,7 @@
 import { create, LogLevel, LogLineSchema, type LogLine } from '@openfeo/client'
 import { expect, test } from 'vitest'
 
-import { appended, earlierThan, fileLine, fileName, gapped, joined, levelWord, lineCount, preceded, resumed, settled, timeOfDay, writtenAt, type Row } from '../src/model/logs'
+import { appended, earlierThan, fileLine, fileName, gapped, joined, levelWord, lineCount, preceded, resumed, settled, timeOfDay, wentOffTop, writtenAt, type Row } from '../src/model/logs'
 
 const line = (seq: number, text = `line ${String(seq)}`, level = LogLevel.INFO, uptimeMs = 1_000 * seq): LogLine =>
   create(LogLineSchema, { seq: BigInt(seq), uptimeMs: BigInt(uptimeMs), level, text })
@@ -197,6 +197,30 @@ test('a mark stands only where the lines after it show that some were skipped th
   // Before any line at all, only the first line ever written shows that nothing was skipped.
   expect(settled(gapped([]), 1n)).toEqual([])
   expect(said(settled(gapped([]), 2n))).toEqual(['gap'])
+})
+
+test('lines went off the top when the page is full and its oldest line is another', () => {
+  const page = joined(lines(1, 2, 3), [])
+  // A line more than the page keeps: the oldest went.
+  expect(wentOffTop(page, appended(page, lines(4), 3), 3)).toBe(true)
+  // Filled to the last place and nothing cut: nothing went.
+  expect(wentOffTop(joined(lines(1, 2), []), appended(joined(lines(1, 2), []), lines(3), 3), 3)).toBe(false)
+  expect(wentOffTop(page, appended(page, lines(4), 5), 5)).toBe(false)
+  expect(wentOffTop(page, gapped(page), 3)).toBe(false)
+  // A mark in view is not a line: the page is as full with it as without.
+  const marked = appended(gapped(page), lines(9), 4)
+  expect(said(appended(marked, lines(10), 4))).toEqual([2, 3, 'gap', 9, 10])
+  expect(wentOffTop(marked, appended(marked, lines(10), 4), 4)).toBe(true)
+  // A page with no line of its own that is full at once: what waited was cut before it was
+  // shown. So with nothing on it, and so with nothing but a mark.
+  const waited = appended(appended([], lines(5, 6, 7), 3), lines(8), 3)
+  expect(wentOffTop([], resumed([], waited, 3), 3)).toBe(true)
+  expect(said(resumed(gapped([]), waited, 3))).toEqual(['gap', 6, 7, 8])
+  expect(wentOffTop(gapped([]), resumed(gapped([]), waited, 3), 3)).toBe(true)
+  // Exactly as many waited as the page keeps and none was cut: from here that looks the same.
+  expect(wentOffTop([], resumed([], appended([], lines(5, 6, 7), 3), 3), 3)).toBe(true)
+  // And a page that is not full lost nothing.
+  expect(wentOffTop([], resumed([], appended([], lines(5, 6), 3), 3), 3)).toBe(false)
 })
 
 test('earlier lines go on top, once', () => {
