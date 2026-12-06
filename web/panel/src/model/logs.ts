@@ -104,6 +104,27 @@ export function gapped(rows: Row[]): Row[] {
 }
 
 /**
+ * `rows` once the feed has taken up again at the line numbered `from`. A mark at their end
+ * was made when a loss was told, before it was known what was lost: it stands if lines after
+ * the newest one held were skipped. When the feed takes up at the line after that one, or
+ * before it, what was skipped is older. The rows are the router's own account as far as their
+ * newest line (an answer is, and what arrived since is marked where it is not), so no line
+ * is missing where the mark stands, and it goes. `under` is the newest line of what `rows`
+ * are to go after, for when they hold no line of their own.
+ *
+ * This takes the first line after word of a loss for the place the feed took up again: the
+ * router sends that word just before the lines it is about.
+ */
+export function settled(rows: Row[], from: bigint, under = 0n): Row[] {
+  if (rows.at(-1)?.kind !== 'gap') {
+    return rows
+  }
+  const last = newest(rows)
+  const held = last === 0n ? under : last
+  return from <= held + 1n ? rows.slice(0, -1) : rows
+}
+
+/**
  * What is shown once Follow is pressed: the rows that were held still, then what waited
  * meanwhile. Both are bounded alike, so when what waited was itself cut, nothing shown before
  * it is left: the top of the page is where what is kept ends, as it always is.

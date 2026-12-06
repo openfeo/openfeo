@@ -20,6 +20,7 @@ import {
   PAGE_LINES,
   preceded,
   resumed,
+  settled,
   timeOfDay,
   TYPING_MS,
   writtenAt,
@@ -140,6 +141,10 @@ function arrived(batch: LogBatch): void {
   if (!loaded.value) {
     return
   }
+  const from = batch.lines[0]?.seq
+  if (from !== undefined) {
+    tookUp(from)
+  }
   if (following.value) {
     show(appended(rows.value, wanted))
   } else {
@@ -150,6 +155,19 @@ function arrived(batch: LogBatch): void {
       waiting.value,
       wanted.filter((line) => line.seq > shown),
     )
+  }
+}
+
+/**
+ * The feed gave lines again, the first numbered `from`. If the last row held (of what waits,
+ * or of what is shown when nothing does) is a mark, it was made when a loss was told and
+ * before it was known what was lost: it stays only if lines are missing there.
+ */
+function tookUp(from: bigint): void {
+  if (waiting.value.length > 0) {
+    waiting.value = settled(waiting.value, from, newest(rows.value))
+  } else {
+    rows.value = settled(rows.value, from)
   }
 }
 

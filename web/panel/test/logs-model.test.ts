@@ -8,7 +8,7 @@
 import { create, LogLevel, LogLineSchema, type LogLine } from '@openfeo/client'
 import { expect, test } from 'vitest'
 
-import { appended, earlierThan, fileLine, fileName, gapped, joined, levelWord, lineCount, preceded, resumed, timeOfDay, writtenAt, type Row } from '../src/model/logs'
+import { appended, earlierThan, fileLine, fileName, gapped, joined, levelWord, lineCount, preceded, resumed, settled, timeOfDay, writtenAt, type Row } from '../src/model/logs'
 
 const line = (seq: number, text = `line ${String(seq)}`, level = LogLevel.INFO, uptimeMs = 1_000 * seq): LogLine =>
   create(LogLineSchema, { seq: BigInt(seq), uptimeMs: BigInt(uptimeMs), level, text })
@@ -167,6 +167,36 @@ test('the page is what it would have been had every line been held, cut at a lin
       }
     }
   }
+})
+
+test('a mark stands only where the lines after it show that some were skipped there', () => {
+  // Word of a loss comes before the lines the feed takes up again with, and a mark is made
+  // when it comes. The first of those lines says what was lost.
+  const rows = gapped(joined(lines(38, 39, 40), []))
+  expect(said(rows)).toEqual([38, 39, 40, 'gap'])
+  // The feed took up again past the line after the newest one held: lines were skipped here.
+  expect(settled(rows, 45n)).toBe(rows)
+  expect(settled(rows, 42n)).toBe(rows)
+  // It took up at the line after the newest one, or before: what was skipped is on the page
+  // already, by the answer that put it there, and nothing is missing where the mark stands.
+  expect(said(settled(rows, 41n))).toEqual([38, 39, 40])
+  expect(said(settled(rows, 12n))).toEqual([38, 39, 40])
+  // Only a mark at the end is in question: one with a line after it was placed by that line.
+  const placed = appended(rows, lines(45))
+  expect(settled(placed, 46n)).toBe(placed)
+  expect(settled(placed, 12n)).toBe(placed)
+  const unmarked = joined(lines(38, 39, 40), [])
+  expect(settled(unmarked, 12n)).toBe(unmarked)
+  expect(settled([], 12n)).toEqual([])
+  // What waits while paused goes after the page: with no line of its own, the newest line
+  // held is the page's.
+  expect(settled(gapped([]), 41n, 40n)).toEqual([])
+  expect(said(settled(gapped([]), 42n, 40n))).toEqual(['gap'])
+  expect(said(settled(gapped(appended([], lines(44))), 45n, 40n))).toEqual([44])
+  expect(said(settled(gapped(appended([], lines(44))), 46n, 40n))).toEqual([44, 'gap'])
+  // Before any line at all, only the first line ever written shows that nothing was skipped.
+  expect(settled(gapped([]), 1n)).toEqual([])
+  expect(said(settled(gapped([]), 2n))).toEqual(['gap'])
 })
 
 test('earlier lines go on top, once', () => {

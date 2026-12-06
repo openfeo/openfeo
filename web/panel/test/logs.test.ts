@@ -462,6 +462,38 @@ test('a loss told by the router is marked where it happened', async () => {
   expect(texts(wrapper).slice(-3)).toEqual(['info  a', 'Some lines were skipped here.', 'info  b'])
 })
 
+test('a loss of lines the page already holds is not marked', async () => {
+  // The router answers a question before it sends what a reader is behind on, so the
+  // reader's place may be well before the answer's last line. Moved up from there, the
+  // reader is told of a loss: of lines the answer holds.
+  const { wrapper, router } = await page()
+  router.lose('logs')
+  await flushPromises()
+  // Until lines come, the page says what it was told.
+  expect(texts(wrapper).at(-1)).toBe('Some lines were skipped here.')
+  // The feed takes up again at a line the page has: nothing is missing after its newest.
+  router.push('logs', batch([LINES[2]!, LINES[3]!]))
+  await flushPromises()
+  expect(texts(wrapper)).toHaveLength(4)
+  router.push('logs', batch([line(43, 'link p0 down')]))
+  await flushPromises()
+  expect(texts(wrapper).slice(3)).toEqual(['info  admin: login from 192.168.1.142', 'info  link p0 down'])
+  // The same while the view is held still: among what waits, and at the end of what is shown.
+  await button(wrapper, 'Pause').trigger('click')
+  router.lose('logs')
+  router.push('logs', batch([line(43, 'link p0 down'), line(44, 'link p0 up')]))
+  await flushPromises()
+  expect(button(wrapper, /^Follow/).text()).toBe('Follow (1 new)')
+  await button(wrapper, /^Follow/).trigger('click')
+  expect(texts(wrapper).slice(4)).toEqual(['info  link p0 down', 'info  link p0 up'])
+  router.lose('logs')
+  await button(wrapper, 'Pause').trigger('click')
+  router.push('logs', batch([line(45, 'wan0: up, 203.0.113.100')]))
+  await flushPromises()
+  await button(wrapper, /^Follow/).trigger('click')
+  expect(texts(wrapper).slice(5)).toEqual(['info  link p0 up', 'info  wan0: up, 203.0.113.100'])
+})
+
 test('a loss told while a question is on its way does not ask again', async () => {
   const first = later<LogsResponse>()
   const { wrapper, router } = await page((fake) => {
