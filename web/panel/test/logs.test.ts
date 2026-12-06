@@ -284,7 +284,10 @@ test('a line that came by both roads is shown once', async () => {
   expect(texts(wrapper).slice(3)).toEqual(['info  admin: login from 192.168.1.142', 'info  link p0 down'])
 })
 
-test('what arrives while a question is on its way is bounded', async () => {
+// What arrives while a question is on its way is held within the page's bound (the model's
+// `appended`), and the page that results is the one it would have been had every line been
+// held: the bound itself shows nowhere. What shows is the top of the page.
+test('lines that arrive while a question is on its way push the answer off the top, and the top says so', async () => {
   const first = later<LogsResponse>()
   const { wrapper, router } = await page((fake) => {
     fake.logsNow = () => first.promise
