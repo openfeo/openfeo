@@ -88,9 +88,13 @@ function newer(now: Clocks): void {
   }
 }
 
-/** Show `next`; when lines went off the top to make room, the top says where they are. */
+/**
+ * Show `next`; when lines went to make room, the top says where they are. The bound is of
+ * lines, so a page that lost any is a full one; and one that had no lines and is full at once
+ * (what waited was cut before it was shown) lost them just the same.
+ */
 function show(next: Row[]): void {
-  if (rows.value.length > 0 && next[0] !== rows.value[0] && lineCount(next) >= KEPT_LINES) {
+  if (next[0] !== rows.value[0] && lineCount(next) >= KEPT_LINES) {
     earlier.value = true
   }
   rows.value = next

@@ -60,11 +60,13 @@ test('lines are appended once, and the oldest go beyond the bound', () => {
   expect(said(appended(rows, lines(3, 4)))).toEqual([1, 2, 3, 4])
   expect(said(appended(rows, lines(2)))).toEqual([1, 2, 3])
   expect(said(appended(rows, lines(4, 5, 6), 5))).toEqual([2, 3, 4, 5, 6])
-  // A mark left at the top says nothing: what it stood between is gone.
+  // The bound is of lines, and a mark is not one: four lines are kept, and the mark among them.
   const marked = appended(gapped(joined(lines(1), [])), lines(5, 6))
   expect(said(marked)).toEqual([1, 'gap', 5, 6])
-  expect(said(appended(marked, lines(7), 4))).toEqual([5, 6, 7])
+  expect(said(appended(marked, lines(7), 4))).toEqual([1, 'gap', 5, 6, 7])
+  // A mark left at the top says nothing: what it stood between is gone.
   expect(said(appended(marked, lines(7), 3))).toEqual([5, 6, 7])
+  expect(said(appended(marked, lines(7, 8), 3))).toEqual([6, 7, 8])
   // Nothing to add changes nothing, and the same rows are handed back.
   expect(appended(rows, [])).toBe(rows)
 })
@@ -114,6 +116,57 @@ test('what waited while paused goes after what is shown', () => {
   // What waited and is already shown is not shown again.
   expect(said(resumed(shown, appended([], lines(2, 3))))).toEqual([1, 2, 3])
   expect(resumed(shown, appended([], lines(1, 2)))).toBe(shown)
+})
+
+test('what was cut from what waited leaves no line of the old page above it', () => {
+  // Two lines shown; while paused come line 10, a loss, and lines 20 to 22. Four lines are
+  // held, and the mark among them.
+  const shown = joined(lines(1, 2), [])
+  let waiting = appended(gapped(appended([], lines(10), 4)), lines(20, 21), 4)
+  waiting = appended(waiting, lines(22), 4)
+  expect(said(waiting)).toEqual([10, 'gap', 20, 21, 22])
+  expect(said(resumed(shown, waiting, 4))).toEqual([10, 'gap', 20, 21, 22])
+  // One more and line 10 goes, and the mark with it. Lines went between 2 and 20: line 2 does
+  // not stand above line 20 as if none had.
+  waiting = appended(waiting, lines(23), 4)
+  expect(said(waiting)).toEqual([20, 21, 22, 23])
+  expect(said(resumed(shown, waiting, 4))).toEqual([20, 21, 22, 23])
+  expect(said(joined(lines(1, 2), waiting, 4))).toEqual([20, 21, 22, 23])
+})
+
+test('the page is what it would have been had every line been held, cut at a line', () => {
+  // Every run of six arrivals while paused, each a line or word of a loss, at every bound up
+  // to five, after a page that ends in a line and one that ends in a mark: what Follow shows
+  // is the end of what it would show with no bound at all. It begins at a line, holds as many
+  // lines as the bound allows, and nothing is left out of its middle.
+  const whole = 1_000
+  for (let kept = 1; kept <= 5; kept++) {
+    const shown = joined(lines(1, 2), [], kept)
+    for (const start of [shown, gapped(shown)]) {
+      for (let run = 0; run < 1 << 6; run++) {
+        let held: Row[] = []
+        let all: Row[] = []
+        for (let step = 0; step < 6; step++) {
+          if ((run >> step) & 1) {
+            held = gapped(held)
+            all = gapped(all)
+          } else {
+            held = appended(held, lines(10 + step), kept)
+            all = appended(all, lines(10 + step), whole)
+          }
+        }
+        const page = said(resumed(start, held, kept))
+        const unbounded = said(resumed(start, all, whole))
+        const told = `kept ${String(kept)}, after ${JSON.stringify(said(start))}, run ${run.toString(2).padStart(6, '0')}: ${JSON.stringify(page)} of ${JSON.stringify(unbounded)}`
+        expect(unbounded.slice(unbounded.length - page.length), told).toEqual(page)
+        const count = (rows: (number | 'gap')[]) => rows.filter((each) => each !== 'gap').length
+        expect(count(page), told).toBe(Math.min(kept, count(unbounded)))
+        if (page.length < unbounded.length) {
+          expect(page[0], told).not.toBe('gap')
+        }
+      }
+    }
+  }
 })
 
 test('earlier lines go on top, once', () => {

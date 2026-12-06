@@ -406,6 +406,44 @@ test('what waits while paused is bounded', async () => {
   expect(wrapper.find('.logs__earlier').text()).toBe('Download has the rest.')
 })
 
+test('with a mark of skipped lines in view, the top still says that lines went', async () => {
+  const { wrapper, router } = await page()
+  // A loss, and then lines until the page holds one more than it keeps: the oldest goes.
+  router.lose('logs')
+  router.push('logs', batch(Array.from({ length: 1997 }, (_, n) => line(900 + n, `line ${String(n)}`))))
+  await flushPromises()
+  const lines = texts(wrapper)
+  // Two thousand lines are kept, and the mark among them is not one of them.
+  expect(lines).toHaveLength(2001)
+  expect(lines.slice(0, 5)).toEqual([
+    'info  wan0: down (the ISP stopped answering)',
+    'error sntp: no answer from 203.0.113.1, trying the next server',
+    'info  admin: login from 192.168.1.142',
+    'Some lines were skipped here.',
+    'info  line 0',
+  ])
+  expect(wrapper.find('.logs__earlier').text()).toBe('Download has the rest.')
+})
+
+test('a page with no lines that fills while paused says where the rest is', async () => {
+  const { wrapper, router } = await page((fake) => {
+    fake.logsNow = () => answer([])
+  })
+  expect(wrapper.find('.logs__none').exists()).toBe(true)
+  await button(wrapper, 'Pause').trigger('click')
+  for (let from = 0; from < 2500; from += 250) {
+    router.push('logs', batch(Array.from({ length: 250 }, (_, n) => line(100 + from + n, `line ${String(from + n)}`))))
+  }
+  await flushPromises()
+  await button(wrapper, /^Follow/).trigger('click')
+  const lines = texts(wrapper)
+  expect(lines).toHaveLength(2000)
+  expect(lines[0]).toBe('info  line 500')
+  // Five hundred lines went before any was shown: there was no top for them to go off, and
+  // the top says where they are all the same.
+  expect(wrapper.find('.logs__earlier').text()).toBe('Download has the rest.')
+})
+
 test('a loss told by the router is marked where it happened', async () => {
   const { wrapper, router } = await page()
   router.push('logs', batch([line(43, 'link p0 down')]))

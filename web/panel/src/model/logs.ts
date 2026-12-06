@@ -3,8 +3,8 @@
 
 // What the Logs page works out (SPEC §8.4). The router answers the newest lines that match a
 // level and a text, and pushes every line written after a subscription; the page joins the
-// two, keeps a bounded number, marks where lines were skipped, and says when each was
-// written. A line's number tells a repeat from a new line and an old line from a newer one.
+// two, keeps a bounded number of lines, marks where lines were skipped, and says when each
+// was written. A line's number tells a repeat from a new line and an old line from a newer one.
 
 import { LogLevel, type LogLine } from '@openfeo/client'
 
@@ -47,13 +47,26 @@ export function newest(rows: Row[]): bigint {
   return 0n
 }
 
-/** `rows` no longer than `kept`, the oldest dropped; a mark left at the top is dropped too. */
+/**
+ * `rows` with no more than `kept` lines, the oldest dropped; a mark left at the top is dropped
+ * too. The bound is of lines, and a mark is not one: whatever was cut, as many lines are left
+ * as the bound allows. So rows that were cut, put after others and cut again, leave none of
+ * the others above them, and a page that lost lines off its top is a full one.
+ */
 function bounded(rows: Row[], kept: number): Row[] {
-  let from = Math.max(0, rows.length - kept)
-  while (rows[from]?.kind === 'gap' && from > 0) {
-    from += 1
+  let lines = 0
+  for (let at = rows.length - 1; at >= 0; at--) {
+    if (rows[at]?.kind !== 'line') {
+      continue
+    }
+    lines += 1
+    if (lines > kept) {
+      // This line is the newest that does not fit. A mark after it stood between it and the
+      // first line kept: at the top it says nothing.
+      return rows.slice(rows[at + 1]?.kind === 'gap' ? at + 2 : at + 1)
+    }
   }
-  return from === 0 ? rows : rows.slice(from)
+  return rows
 }
 
 /**
