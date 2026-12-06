@@ -421,6 +421,43 @@ test('a loss told by the router is marked where it happened', async () => {
   expect(texts(wrapper).slice(-3)).toEqual(['info  a', 'Some lines were skipped here.', 'info  b'])
 })
 
+test('a loss told while a question is on its way does not ask again', async () => {
+  const first = later<LogsResponse>()
+  const { wrapper, router } = await page((fake) => {
+    fake.logsNow = () => first.promise
+  })
+  // A router too busy to keep this reader up, and an answer that is slow to come: the page
+  // waits for the one answer. It is the router's own account, made after it said this.
+  router.push('logs', batch([LINES[2]!]))
+  router.lose('logs')
+  router.lose('logs')
+  await flushPromises()
+  expect(router.calls.logs).toHaveLength(1)
+  first.resolve(answer(LINES))
+  await flushPromises()
+  expect(router.calls.logs).toHaveLength(1)
+  expect(texts(wrapper)).toHaveLength(4)
+  expect(texts(wrapper)).not.toContain('Some lines were skipped here.')
+  // Following from there, a loss is marked as it always is.
+  router.lose('logs')
+  router.push('logs', batch([line(900, 'link p0 up')]))
+  await flushPromises()
+  expect(texts(wrapper).slice(3)).toEqual(['info  admin: login from 192.168.1.142', 'Some lines were skipped here.', 'info  link p0 up'])
+})
+
+test('a loss before a line newer than the answer is marked between them', async () => {
+  const { wrapper, router } = await page()
+  const debug = later<LogsResponse>()
+  router.logsNow = () => debug.promise
+  await level(wrapper, 'Debug').trigger('click')
+  router.lose('logs')
+  router.push('logs', batch([line(900, 'link p0 up')]))
+  debug.resolve(answer(LINES))
+  await flushPromises()
+  expect(router.calls.logs).toHaveLength(2)
+  expect(texts(wrapper).slice(3)).toEqual(['info  admin: login from 192.168.1.142', 'Some lines were skipped here.', 'info  link p0 up'])
+})
+
 test('Download saves the whole log whatever the filter', async () => {
   const pages = new Map<bigint, LogsResponse>([
     [0n, answer([line(5, 'e', LogLevel.DEBUG), line(6, 'f', LogLevel.ERROR, 0)], true)],

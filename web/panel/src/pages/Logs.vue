@@ -152,8 +152,11 @@ function arrived(batch: LogBatch): void {
 /** The router skipped lines (this reader fell behind, or the socket was away). */
 function lost(): void {
   if (pending !== null) {
-    // The view is being made anyway: make it afresh, from the router's own account.
-    void ask()
+    // The answer on its way is the router's own account, made after the router said this.
+    // Nothing is asked again: under a router too busy to keep this reader up, each new
+    // question would be overtaken as the last was, and the page would never be shown. The
+    // mark waits with what is held, and stands if lines newer than the answer follow it.
+    pending = gapped(pending)
   } else if (loaded.value && following.value) {
     rows.value = gapped(rows.value)
   } else if (loaded.value) {

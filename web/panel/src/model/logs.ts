@@ -51,10 +51,21 @@ function bounded(rows: Row[], kept: number): Row[] {
  * answer was on its way (`live`, held as rows are) and are newer. The page subscribes before
  * it asks, so a line may come by both roads, and one that came live is in the answer unless
  * it was written after the router looked.
+ *
+ * A loss told meanwhile is a mark among what came live. The answer is the router's own
+ * account of every line up to its last, and the router makes it after it has said what it
+ * skipped (one socket carries both, in order): a mark stands only where a line newer than
+ * the answer follows it, or where one came before it.
  */
 export function joined(answer: LogLine[], live: Row[], kept = KEPT_LINES): Row[] {
   const last = answer.at(-1)?.seq ?? 0n
-  return bounded([...answer.map(row), ...live.filter((each) => each.kind === 'line' && each.line.seq > last)], kept)
+  const first = live.findIndex((each) => each.kind === 'line' && each.line.seq > last)
+  if (first < 0) {
+    return bounded(answer.map(row), kept)
+  }
+  // A mark just before the first newer line: lines were skipped between the answer and it.
+  const from = live[first - 1]?.kind === 'gap' ? first - 1 : first
+  return bounded([...answer.map(row), ...live.slice(from)], kept)
 }
 
 /** `rows` with `lines` after them: no line twice, and the oldest dropped beyond `kept`. */

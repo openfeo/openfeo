@@ -37,6 +37,24 @@ test('a line that came by both roads is shown once', () => {
   expect(said(joined(lines(5, 6, 7), held, 3))).toEqual([6, 7, 8])
 })
 
+test('a loss told while the answer was on its way is marked where the answer does not reach', () => {
+  // The answer is the router's own account of every line up to its last one, made after the
+  // router said what it had skipped: a loss with nothing newer after it is no loss.
+  expect(said(joined(lines(38, 39, 40), gapped([])))).toEqual([38, 39, 40])
+  expect(said(joined(lines(38, 39, 40), appended(gapped(live(39)), lines(40))))).toEqual([38, 39, 40])
+  expect(said(joined(lines(38, 39, 40), gapped(live(39, 40))))).toEqual([38, 39, 40])
+  expect(said(joined([], gapped([])))).toEqual([])
+  // A line newer than the answer came after the loss: lines were skipped between the two.
+  expect(said(joined(lines(38, 39, 40), appended(gapped([]), lines(45))))).toEqual([38, 39, 40, 'gap', 45])
+  expect(said(joined(lines(38, 39, 40), appended(gapped(live(40)), lines(45))))).toEqual([38, 39, 40, 'gap', 45])
+  expect(said(joined([], appended(gapped([]), lines(45))))).toEqual(['gap', 45])
+  // A loss among the newer lines, or after them, keeps its place.
+  expect(said(joined(lines(38), appended(gapped(live(41)), lines(45))))).toEqual([38, 41, 'gap', 45])
+  expect(said(joined(lines(38), gapped(live(41))))).toEqual([38, 41, 'gap'])
+  // One mark for one loss, however the lines fall around it.
+  expect(said(joined(lines(38, 39), appended(gapped(appended(gapped(live(39)), lines(42))), lines(50))))).toEqual([38, 39, 'gap', 42, 'gap', 50])
+})
+
 test('lines are appended once, and the oldest go beyond the bound', () => {
   const rows = joined(lines(1, 2, 3), [])
   expect(said(appended(rows, lines(3, 4)))).toEqual([1, 2, 3, 4])
