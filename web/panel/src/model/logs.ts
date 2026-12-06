@@ -3,8 +3,8 @@
 
 // What the Logs page works out (SPEC §8.4). The router answers the newest lines that match a
 // level and a text, and pushes every line written after a subscription; the page joins the
-// two, keeps a bounded number, marks where lines were skipped, and says when each was
-// written. A line's number tells a repeat from a new line and an old line from a newer one.
+// two, keeps a bounded number of lines, marks where lines were skipped, and says when each
+// was written. A line's number tells a repeat from a new line and an old line from a newer one.
 
 import { LogLevel, type LogLine } from '@openfeo/client'
 
@@ -25,6 +25,16 @@ export interface Clocks {
 }
 
 const row = (line: LogLine): Row => ({ kind: 'line', line })
+/** A mark that lines were skipped after the line numbered `after`. It is named for that line, so no two on a page share a name. */
+const mark = (after: bigint): Row => ({ kind: 'gap', key: `gap-after-${String(after)}` })
+
+/**
+ * `held`, about to go on the page after the line numbered `after`. A mark that begins it was
+ * made before it was known what it would follow: it is named again, for that line.
+ */
+function placed(held: Row[], after: bigint): Row[] {
+  return held[0]?.kind === 'gap' ? [mark(after), ...held.slice(1)] : held
+}
 
 /** The number of the newest line in `rows`; 0 when there is none. */
 export function newest(rows: Row[]): bigint {
@@ -37,23 +47,48 @@ export function newest(rows: Row[]): bigint {
   return 0n
 }
 
-/** `rows` no longer than `kept`, the oldest dropped; a mark left at the top is dropped too. */
+/**
+ * `rows` with no more than `kept` lines, the oldest dropped; a mark left at the top is dropped
+ * too. The bound is of lines, and a mark is not one: whatever was cut, as many lines are left
+ * as the bound allows. So rows that were cut, put after others and cut again, leave none of
+ * the others above them, and a page that lost lines off its top is a full one.
+ */
 function bounded(rows: Row[], kept: number): Row[] {
-  let from = Math.max(0, rows.length - kept)
-  while (rows[from]?.kind === 'gap' && from > 0) {
-    from += 1
+  let lines = 0
+  for (let at = rows.length - 1; at >= 0; at--) {
+    if (rows[at]?.kind !== 'line') {
+      continue
+    }
+    lines += 1
+    if (lines > kept) {
+      // This line is the newest that does not fit. A mark after it stood between it and the
+      // first line kept: at the top it says nothing.
+      return rows.slice(rows[at + 1]?.kind === 'gap' ? at + 2 : at + 1)
+    }
   }
-  return from === 0 ? rows : rows.slice(from)
+  return rows
 }
 
 /**
- * What to show once the router has answered: its lines, then those that arrived live and are
- * newer. The page subscribes before it asks, so a line may come by both roads, and one that
- * came live is in the answer unless it was written after the router looked.
+ * What to show once the router has answered: its lines, then those that arrived while the
+ * answer was on its way (`live`, held as rows are) and are newer. The page subscribes before
+ * it asks, so a line may come by both roads, and one that came live is in the answer unless
+ * it was written after the router looked.
+ *
+ * A loss told meanwhile is a mark among what came live. The answer is the router's own
+ * account of every line up to its last, and the router makes it after it has said what it
+ * skipped (one socket carries both, in order): a mark stands only where a line newer than
+ * the answer follows it, or where one came before it.
  */
-export function joined(answer: LogLine[], live: LogLine[], kept = KEPT_LINES): Row[] {
+export function joined(answer: LogLine[], live: Row[], kept = KEPT_LINES): Row[] {
   const last = answer.at(-1)?.seq ?? 0n
-  return bounded([...answer, ...live.filter((line) => line.seq > last)].map(row), kept)
+  const first = live.findIndex((each) => each.kind === 'line' && each.line.seq > last)
+  if (first < 0) {
+    return bounded(answer.map(row), kept)
+  }
+  // A mark just before the first newer line: lines were skipped between the answer and it.
+  const from = live[first - 1]?.kind === 'gap' ? first - 1 : first
+  return bounded([...answer.map(row), ...placed(live.slice(from), last)], kept)
 }
 
 /** `rows` with `lines` after them: no line twice, and the oldest dropped beyond `kept`. */
@@ -65,7 +100,28 @@ export function appended(rows: Row[], lines: LogLine[], kept = KEPT_LINES): Row[
 
 /** `rows` with a mark at the end that lines were skipped here; never two marks together. */
 export function gapped(rows: Row[]): Row[] {
-  return rows.at(-1)?.kind === 'gap' ? rows : [...rows, { kind: 'gap', key: `gap-after-${String(newest(rows))}` }]
+  return rows.at(-1)?.kind === 'gap' ? rows : [...rows, mark(newest(rows))]
+}
+
+/**
+ * `rows` once the feed has taken up again at the line numbered `from`. A mark at their end
+ * was made when a loss was told, before it was known what was lost: it stands if lines after
+ * the newest one held were skipped. When the feed takes up at the line after that one, or
+ * before it, what was skipped is older. The rows are the router's own account as far as their
+ * newest line (an answer is, and what arrived since is marked where it is not), so no line
+ * is missing where the mark stands, and it goes. `under` is the newest line of what `rows`
+ * are to go after, for when they hold no line of their own.
+ *
+ * This takes the first line after word of a loss for the place the feed took up again: the
+ * router sends that word just before the lines it is about.
+ */
+export function settled(rows: Row[], from: bigint, under = 0n): Row[] {
+  if (rows.at(-1)?.kind !== 'gap') {
+    return rows
+  }
+  const last = newest(rows)
+  const held = last === 0n ? under : last
+  return from <= held + 1n ? rows.slice(0, -1) : rows
 }
 
 /**
@@ -83,7 +139,17 @@ export function resumed(shown: Row[], waiting: Row[], kept = KEPT_LINES): Row[] 
   }
   // A mark that begins what waited would stand beside one that ends what is shown.
   const after = shown.at(-1)?.kind === 'gap' && fresh[0]?.kind === 'gap' ? fresh.slice(1) : fresh
-  return after.length === 0 ? shown : bounded([...shown, ...after], kept)
+  return after.length === 0 ? shown : bounded([...shown, ...placed(after, last)], kept)
+}
+
+/**
+ * Lines went to make room when `after` took the place of `before` on the page: the page is
+ * full, and its oldest line is not the one it was. A page with no line of its own that is full
+ * at once counts, for what waited to go on it was cut before it was shown; when exactly as
+ * many waited as the page keeps none was, and from here that looks the same.
+ */
+export function wentOffTop(before: Row[], after: Row[], kept = KEPT_LINES): boolean {
+  return lineCount(after) >= kept && earlierThan(after) !== earlierThan(before)
 }
 
 /** `rows` with `lines` before them: the ones older than the oldest shown, and no line twice. */

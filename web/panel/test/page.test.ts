@@ -339,9 +339,19 @@ test('a router that has seen nothing happen says so', async () => {
 })
 
 test('the uptime keeps counting between the router’s words', async () => {
-  const { wrapper } = await loaded()
+  const { wrapper, router } = await loaded()
   expect(wrapper.find('.ofo-topbar__meta').text()).toBe('0.4.0 · up 3d 4h')
-  await vi.advanceTimersByTimeAsync(3_600_000)
+  // The router last spoke two seconds short of the hour, and says nothing more: the page
+  // counts on by its own clock. (An hour of the page's ticks from the fixture's uptime shows
+  // the same and takes seconds to run: more than a test is given on a busy machine.)
+  const nearly = state()
+  if (nearly.system !== undefined) {
+    nearly.system.uptimeSecs = BigInt(3 * 86_400 + 5 * 3_600 - 2)
+  }
+  router.push('state', nearly)
+  await flushPromises()
+  expect(wrapper.find('.ofo-topbar__meta').text()).toBe('0.4.0 · up 3d 4h')
+  await vi.advanceTimersByTimeAsync(3_000)
   expect(wrapper.find('.ofo-topbar__meta').text()).toBe('0.4.0 · up 3d 5h')
 })
 

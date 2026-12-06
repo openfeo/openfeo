@@ -25,8 +25,7 @@ use crate::clock;
 pub const DEFAULT_RING_BYTES: usize = 8 * 1024 * 1024;
 /// Longest line handed to `/dev/kmsg` (the kernel truncates around 1024 bytes).
 pub const KMSG_MAX_LINE: usize = 1000;
-/// The most text one line holds in the ring; a longer one is cut on a character and ends
-/// with `…`.
+/// The most text one line holds in the ring; a longer one is cut to end with `…` within it.
 pub const MAX_LINE: usize = 16 * 1024;
 /// The crates whose lines are kept from DEBUG up: the router's own.
 const OWN_TARGETS: &str = "openfeo";
@@ -257,26 +256,69 @@ impl Ring {
     }
 }
 
-/// A line's text as the ring keeps it: one line, whatever a name taken from the network had in
-/// it. A control character or a line separator is written as its escape (`\n`, `\u{1b}`), and
-/// text beyond [`MAX_LINE`] bytes is cut on a character and said to be with `…`.
+/// The mark at the end of a line that was cut.
+const CUT: char = '…';
+
+/// Whether a character is written as its escape and not as itself: one that ends a line or
+/// moves the cursor (a control character, a line separator), and one that is not shown. Those
+/// are the characters Unicode says a display leaves out (`Default_Ignorable_Code_Point`: the
+/// ones that turn text round, the ones with no width, the fillers, the selectors of a variant,
+/// the tags) and the three marks of an annotation. Left as itself, one of them makes a line
+/// read as something it does not hold.
+fn escaped(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            // The soft hyphen, the grapheme joiner, the Arabic letter mark.
+            '\u{ad}' | '\u{34f}' | '\u{61c}'
+            // The Hangul and Khmer fillers; the Mongolian selectors and vowel separator.
+            | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            // The zero width space and joiners, and the two direction marks.
+            | '\u{200b}'..='\u{200f}'
+            // The line and paragraph separators, then the embeddings and overrides.
+            | '\u{2028}'..='\u{202e}'
+            // The word joiner, the invisible operators, the isolates.
+            | '\u{2060}'..='\u{206f}'
+            // Two more Hangul fillers, either side of the selectors of a variant and the
+            // zero width no-break space.
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            // Code points kept for more of the same, and the marks of an annotation.
+            | '\u{fff0}'..='\u{fffb}'
+            // The controls of shorthand, the beams and slurs of written music.
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            // The tags, more selectors, and the rest of their block.
+            | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// A line's text as the ring keeps it: one line that reads as what it holds, whatever a name
+/// taken from the network had in it. A character that [`escaped`] names is written as its
+/// escape (`\n`, `\u{1b}`, `\u{202e}`), and text beyond [`MAX_LINE`] bytes is cut between two
+/// characters, or before an escape and never inside one, and ends in `…` within that limit.
 fn kept(text: &str) -> String {
+    let room = MAX_LINE - CUT.len_utf8();
     let mut kept = String::with_capacity(text.len().min(MAX_LINE));
+    // How much of `kept` leaves room to say that it was cut.
+    let mut fits = 0;
     for c in text.chars() {
-        let escaped = c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-        let size = if escaped {
+        let escape = escaped(c);
+        let size = if escape {
             c.escape_default().len()
         } else {
             c.len_utf8()
         };
         if kept.len() + size > MAX_LINE {
-            kept.push('…');
+            kept.truncate(fits);
+            kept.push(CUT);
             break;
         }
-        if escaped {
+        if escape {
             kept.extend(c.escape_default());
         } else {
             kept.push(c);
+        }
+        if kept.len() <= room {
+            fits = kept.len();
         }
     }
     kept
@@ -711,16 +753,116 @@ mod tests {
         ring.push(Level::INFO, "leased to Küche");
         let kept = ring.tail(3);
         assert!(kept[0].ends_with('…'), "the cut is not said");
-        let text = kept[0].trim_end_matches('…');
+        // The whole of it, the mark that it was cut included, is within the limit, and the
+        // cut falls on a character as near to the limit as one fits.
         assert!(
-            text.len() <= MAX_LINE && text.len() > MAX_LINE - 2,
+            (MAX_LINE - 1..=MAX_LINE).contains(&kept[0].len()),
             "{}",
-            text.len()
+            kept[0].len()
         );
+        let text = kept[0].trim_end_matches('…');
         assert!(text[1..].chars().all(|c| c == 'ü'));
         assert_eq!(kept[1], "a\\nb\\u{1b}[31m\\r\\u{2028}");
         assert_eq!(kept[2], "leased to Küche");
         assert_eq!(MAX_LINE, 16 * 1024);
+    }
+
+    #[test]
+    fn a_line_that_just_fits_is_kept_whole() {
+        let ring = Ring::new(DEFAULT_RING_BYTES);
+        ring.push(Level::INFO, &"a".repeat(MAX_LINE));
+        ring.push(Level::INFO, &"a".repeat(MAX_LINE + 1));
+        let kept = ring.tail(2);
+        assert_eq!(kept[0], "a".repeat(MAX_LINE));
+        assert_eq!(
+            kept[1],
+            format!("{}…", "a".repeat(MAX_LINE - '…'.len_utf8()))
+        );
+        // An escape is cut whole or kept whole, never part of one: here the cut has to go
+        // back over a whole escape to leave room for its mark.
+        ring.push(
+            Level::INFO,
+            &format!("{}\u{1b}bb", "a".repeat(MAX_LINE - 7)),
+        );
+        assert_eq!(ring.tail(1)[0], format!("{}…", "a".repeat(MAX_LINE - 7)));
+    }
+
+    #[test]
+    fn a_character_that_hides_or_reorders_is_written_as_its_escape() {
+        let ring = Ring::new(DEFAULT_RING_BYTES);
+        // Text from outside reaches the log as it was sent: what the ISP's DHCP server says
+        // when it refuses a request, for one. Some that turns the rest of the line round:
+        ring.push(Level::INFO, "wan wan0 dhcp nak \u{202e}txt.exe\u{202c} now");
+        // some with no width in it, which makes two words look like one:
+        ring.push(Level::INFO, "ad\u{200b}m\u{200d}i\u{feff}n\u{ad}\u{2060}");
+        // and the newer marks that do what the first ones did.
+        ring.push(
+            Level::INFO,
+            "\u{2066}a\u{2067}b\u{2068}c\u{2069}\u{61c}\u{200e}\u{200f}",
+        );
+        // Letters stay letters, whatever the script.
+        ring.push(Level::INFO, "leased to Küche, 台所, مطبخ, 🍳");
+        assert_eq!(
+            ring.tail(4),
+            vec![
+                "wan wan0 dhcp nak \\u{202e}txt.exe\\u{202c} now",
+                "ad\\u{200b}m\\u{200d}i\\u{feff}n\\u{ad}\\u{2060}",
+                "\\u{2066}a\\u{2067}b\\u{2068}c\\u{2069}\\u{61c}\\u{200e}\\u{200f}",
+                "leased to Küche, 台所, مطبخ, 🍳",
+            ]
+        );
+    }
+
+    /// The characters that are written as escapes, held at both ends of every run of them:
+    /// the ones Unicode says are not to be shown (its `Default_Ignorable_Code_Point`), the
+    /// two separators and the three marks of an annotation.
+    #[test]
+    fn every_run_of_hidden_characters_is_escaped_from_its_first_to_its_last() {
+        const RUNS: [(u32, u32); 19] = [
+            (0xad, 0xad),
+            (0x34f, 0x34f),
+            (0x61c, 0x61c),
+            (0x115f, 0x1160),
+            (0x17b4, 0x17b5),
+            (0x180b, 0x180f),
+            (0x200b, 0x200f),
+            (0x2028, 0x202e),
+            (0x2060, 0x206f),
+            (0x3164, 0x3164),
+            (0xfe00, 0xfe0f),
+            (0xfeff, 0xfeff),
+            (0xffa0, 0xffa0),
+            (0xfff0, 0xfffb),
+            (0x1bca0, 0x1bca3),
+            (0x1d173, 0x1d17a),
+            (0xe0000, 0xe0fff),
+            // And the control characters, which `char` knows.
+            (0x00, 0x1f),
+            (0x7f, 0x9f),
+        ];
+        let kept_as = |point: u32| {
+            let c = char::from_u32(point).unwrap();
+            let ring = Ring::new(DEFAULT_RING_BYTES);
+            ring.push(Level::INFO, &format!("a{c}b"));
+            ring.tail(1).remove(0)
+        };
+        for (first, last) in RUNS {
+            for point in [first, last] {
+                let c = char::from_u32(point).unwrap();
+                assert_eq!(
+                    kept_as(point),
+                    format!("a{}b", c.escape_default()),
+                    "U+{point:04X} is not escaped"
+                );
+            }
+            // The neighbours on either side are themselves, unless another run begins there.
+            for point in [first.wrapping_sub(1), last + 1] {
+                let in_a_run = RUNS.iter().any(|(a, b)| (*a..=*b).contains(&point));
+                if let Some(c) = char::from_u32(point).filter(|_| !in_a_run) {
+                    assert_eq!(kept_as(point), format!("a{c}b"), "U+{point:04X} is escaped");
+                }
+            }
+        }
     }
 
     #[test]

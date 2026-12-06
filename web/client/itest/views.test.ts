@@ -7,7 +7,7 @@
 import { afterAll, expect, test } from 'vitest'
 
 import { ask } from '../../scripts/labctl.mjs'
-import { LogLevel, logMatches, Router, RouteKind, WanPhase, type LogLine } from '../src/index.js'
+import { ErrorCode, LOG_TEXT_BYTES, LogLevel, logMatches, logTextFits, Router, RouteKind, WanPhase, type LogLine } from '../src/index.js'
 import { stateWhere, waitFor } from './support.js'
 
 const BASE = process.env.OPENFEO_ROUTER ?? ''
@@ -44,6 +44,13 @@ test('the log is read back, and a cut WAN is pushed as its line', async () => {
   expect(newest.earlier).toBe(true)
   const before = await a.logs({ limit: 5, beforeSeq: newest.lines[0]?.seq ?? 0n })
   expect(before.lines.at(-1)?.seq).toBe((newest.lines[0]?.seq ?? 0n) - 1n)
+  // The router and this client agree on how long a text to look for may be: at the limit it
+  // is looked for, and one byte more is refused. Bytes, so a letter of two takes two.
+  const atTheLimit = 'é'.repeat(LOG_TEXT_BYTES / 2)
+  expect(logTextFits(atTheLimit)).toBe(true)
+  expect((await a.logs({ contains: atTheLimit })).timeUnixMs > 0n).toBe(true)
+  expect(logTextFits(`${atTheLimit}a`)).toBe(false)
+  await expect(a.logs({ contains: `${atTheLimit}a` })).rejects.toMatchObject({ code: ErrorCode.INVALID_ARGUMENT })
 
   const seen: LogLine[] = []
   let lost = 0

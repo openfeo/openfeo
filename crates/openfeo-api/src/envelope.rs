@@ -359,6 +359,12 @@ impl Conn {
     /// Lines of the log, with whether some were skipped before them. Dropped unless
     /// subscribed. Lines that follow others not yet sent go after them, in one batch with
     /// the newer clocks.
+    ///
+    /// Word of a loss goes out before the log's lines ([`Self::next_out`]), and a reader takes
+    /// the first line after it for the place its feed took up again: the panel's Logs page
+    /// decides by that line whether lines are missing where it stands. That holds while no
+    /// batch that comes with a loss is joined to one that waits, and none is: whoever drives a
+    /// connection sends everything it holds before taking the next batch.
     pub fn push_logs(&mut self, batch: LogBatch, lost: bool) {
         if !self.wants(Topic::Logs) {
             return;

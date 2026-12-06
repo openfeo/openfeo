@@ -332,7 +332,8 @@ message LogBatch {
 message LogsRequest {
   // This level and everything more serious; unspecified means every line.
   LogLevel level = 1;
-  // Only lines whose text holds this, without regard to ASCII case; empty for all.
+  // Only lines whose text holds this, without regard to ASCII case; empty for all. At most
+  // 256 bytes: a longer one is refused (INVALID_ARGUMENT).
   string contains = 2;
   // Only lines before this one; 0 for the newest.
   uint64 before_seq = 3;

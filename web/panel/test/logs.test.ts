@@ -212,6 +212,37 @@ test('typed text is asked for after a pause', async () => {
   expect(router.calls.logs.at(-1)).toEqual({ level: LogLevel.INFO, contains: '', limit: 200 })
 })
 
+test('a text too long for the router to look for is not asked for', async () => {
+  const { wrapper, router } = await page()
+  expect(wrapper.find('.logs__long').exists()).toBe(false)
+  expect(box(wrapper).attributes('aria-invalid')).toBeUndefined()
+  // The router takes 256 bytes; one more and it would refuse, with nothing to try again.
+  await box(wrapper).setValue('a'.repeat(257))
+  expect(wrapper.find('.logs__long').text()).toBe('That is too long to look for: the router takes at most 256 bytes of text.')
+  expect(box(wrapper).attributes('aria-invalid')).toBe('true')
+  vi.advanceTimersByTime(300)
+  await flushPromises()
+  expect(router.calls.logs).toHaveLength(1)
+  expect(wrapper.find('.logs__failed').exists()).toBe(false)
+  // The view is still the one last asked for: a line that arrives is matched by that text.
+  router.push('logs', batch([line(43, 'link p0 down')]))
+  await flushPromises()
+  expect(texts(wrapper).at(-1)).toBe('info  link p0 down')
+  // Bytes are counted, not letters.
+  await box(wrapper).setValue('é'.repeat(129))
+  vi.advanceTimersByTime(300)
+  await flushPromises()
+  expect(wrapper.find('.logs__long').exists()).toBe(true)
+  expect(router.calls.logs).toHaveLength(1)
+  // At the limit it is asked for, and nothing is said.
+  await box(wrapper).setValue('é'.repeat(128))
+  expect(wrapper.find('.logs__long').exists()).toBe(false)
+  expect(box(wrapper).attributes('aria-invalid')).toBeUndefined()
+  vi.advanceTimersByTime(300)
+  await flushPromises()
+  expect(router.calls.logs.at(-1)).toEqual({ level: LogLevel.INFO, contains: 'é'.repeat(128), limit: 200 })
+})
+
 test('an answer to a filter since changed is dropped', async () => {
   const { wrapper, router } = await page()
   const initial = texts(wrapper)
@@ -253,6 +284,28 @@ test('a line that came by both roads is shown once', async () => {
   expect(texts(wrapper).slice(3)).toEqual(['info  admin: login from 192.168.1.142', 'info  link p0 down'])
 })
 
+// What arrives while a question is on its way is held within the page's bound (the model's
+// `appended`), and the page that results is the one it would have been had every line been
+// held: the bound itself shows nowhere. What shows is the top of the page.
+test('lines that arrive while a question is on its way push the answer off the top, and the top says so', async () => {
+  const first = later<LogsResponse>()
+  const { wrapper, router } = await page((fake) => {
+    fake.logsNow = () => first.promise
+  })
+  for (let from = 0; from < 2500; from += 250) {
+    router.push('logs', batch(Array.from({ length: 250 }, (_, n) => line(100 + from + n, `line ${String(from + n)}`))))
+  }
+  first.resolve(answer([LINES[3]!]))
+  await flushPromises()
+  const lines = texts(wrapper)
+  expect(lines).toHaveLength(2000)
+  expect(lines[0]).toBe('info  line 500')
+  expect(lines.at(-1)).toBe('info  line 2499')
+  // The answer said that nothing earlier matched, and so it was when the router looked. The
+  // lines that went to keep within the bound are earlier ones all the same: the top says so.
+  expect(wrapper.find('.logs__earlier').text()).toBe('Download has the rest.')
+})
+
 test('Earlier lines fetches the ones before', async () => {
   const { wrapper, router } = await page((fake) => {
     fake.logsNow = (ask) => (ask.beforeSeq === undefined ? answer(LINES, true) : answer([line(30, 'link p0 up'), line(31, 'wan0: up, 203.0.113.100')], false))
@@ -264,6 +317,30 @@ test('Earlier lines fetches the ones before', async () => {
   // No more before these: the button goes. The reader is looking back, so the view holds still.
   expect(wrapper.findAll('.page button').some((each) => each.text() === 'Earlier lines')).toBe(false)
   expect(button(wrapper, 'Follow').exists()).toBe(true)
+})
+
+test('Earlier lines does nothing while a question is on its way', async () => {
+  const { wrapper, router } = await page((fake) => {
+    fake.logsNow = () => answer(LINES, true)
+  })
+  // A level is chosen, and until its answer comes the page shows the lines of the old one.
+  const debug = later<LogsResponse>()
+  router.logsNow = (ask) => (ask.beforeSeq === undefined ? debug.promise : answer([line(30, 'link p0 up')]))
+  await level(wrapper, 'Debug').trigger('click')
+  await button(wrapper, 'Earlier lines').trigger('click')
+  await flushPromises()
+  // Lines before the old page's oldest, picked by the new level, would sit on top of the new
+  // page with a hole under them: they are not asked for, and the view is not held still.
+  expect(router.calls.logs.filter((ask) => ask.beforeSeq !== undefined)).toEqual([])
+  expect(button(wrapper, 'Pause').exists()).toBe(true)
+  debug.resolve(answer([line(60, 'apply links ops=3', LogLevel.DEBUG), line(61, 'link p0 down')], true))
+  await flushPromises()
+  expect(texts(wrapper)).toEqual(['debug apply links ops=3', 'info  link p0 down'])
+  // Once the answer is there, the lines before it are the ones before its own oldest.
+  await button(wrapper, 'Earlier lines').trigger('click')
+  await flushPromises()
+  expect(router.calls.logs.at(-1)).toEqual({ level: LogLevel.DEBUG, contains: '', limit: 200, beforeSeq: 60n })
+  expect(texts(wrapper)).toEqual(['info  link p0 up', 'debug apply links ops=3', 'info  link p0 down'])
 })
 
 test('at two thousand lines the page says where the rest is', async () => {
@@ -329,6 +406,44 @@ test('what waits while paused is bounded', async () => {
   expect(wrapper.find('.logs__earlier').text()).toBe('Download has the rest.')
 })
 
+test('with a mark of skipped lines in view, the top still says that lines went', async () => {
+  const { wrapper, router } = await page()
+  // A loss, and then lines until the page holds one more than it keeps: the oldest goes.
+  router.lose('logs')
+  router.push('logs', batch(Array.from({ length: 1997 }, (_, n) => line(900 + n, `line ${String(n)}`))))
+  await flushPromises()
+  const lines = texts(wrapper)
+  // Two thousand lines are kept, and the mark among them is not one of them.
+  expect(lines).toHaveLength(2001)
+  expect(lines.slice(0, 5)).toEqual([
+    'info  wan0: down (the ISP stopped answering)',
+    'error sntp: no answer from 203.0.113.1, trying the next server',
+    'info  admin: login from 192.168.1.142',
+    'Some lines were skipped here.',
+    'info  line 0',
+  ])
+  expect(wrapper.find('.logs__earlier').text()).toBe('Download has the rest.')
+})
+
+test('a page with no lines that fills while paused says where the rest is', async () => {
+  const { wrapper, router } = await page((fake) => {
+    fake.logsNow = () => answer([])
+  })
+  expect(wrapper.find('.logs__none').exists()).toBe(true)
+  await button(wrapper, 'Pause').trigger('click')
+  for (let from = 0; from < 2500; from += 250) {
+    router.push('logs', batch(Array.from({ length: 250 }, (_, n) => line(100 + from + n, `line ${String(from + n)}`))))
+  }
+  await flushPromises()
+  await button(wrapper, /^Follow/).trigger('click')
+  const lines = texts(wrapper)
+  expect(lines).toHaveLength(2000)
+  expect(lines[0]).toBe('info  line 500')
+  // Five hundred lines went before any was shown: there was no top for them to go off, and
+  // the top says where they are all the same.
+  expect(wrapper.find('.logs__earlier').text()).toBe('Download has the rest.')
+})
+
 test('a loss told by the router is marked where it happened', async () => {
   const { wrapper, router } = await page()
   router.push('logs', batch([line(43, 'link p0 down')]))
@@ -345,6 +460,90 @@ test('a loss told by the router is marked where it happened', async () => {
   await flushPromises()
   await button(wrapper, /^Follow/).trigger('click')
   expect(texts(wrapper).slice(-3)).toEqual(['info  a', 'Some lines were skipped here.', 'info  b'])
+})
+
+test('a loss of lines the page already holds is not marked', async () => {
+  // The router answers a question before it sends what a reader is behind on, so the
+  // reader's place may be well before the answer's last line. Moved up from there, the
+  // reader is told of a loss: of lines the answer holds.
+  const { wrapper, router } = await page()
+  router.lose('logs')
+  await flushPromises()
+  // Until lines come, the page says what it was told.
+  expect(texts(wrapper).at(-1)).toBe('Some lines were skipped here.')
+  // The feed takes up again at a line the page has: nothing is missing after its newest.
+  router.push('logs', batch([LINES[2]!, LINES[3]!]))
+  await flushPromises()
+  expect(texts(wrapper)).toHaveLength(4)
+  router.push('logs', batch([line(43, 'link p0 down')]))
+  await flushPromises()
+  expect(texts(wrapper).slice(3)).toEqual(['info  admin: login from 192.168.1.142', 'info  link p0 down'])
+  // The same while the view is held still: among what waits, and at the end of what is shown.
+  await button(wrapper, 'Pause').trigger('click')
+  router.lose('logs')
+  router.push('logs', batch([line(43, 'link p0 down'), line(44, 'link p0 up')]))
+  await flushPromises()
+  expect(button(wrapper, /^Follow/).text()).toBe('Follow (1 new)')
+  await button(wrapper, /^Follow/).trigger('click')
+  expect(texts(wrapper).slice(4)).toEqual(['info  link p0 down', 'info  link p0 up'])
+  router.lose('logs')
+  await button(wrapper, 'Pause').trigger('click')
+  router.push('logs', batch([line(45, 'wan0: up, 203.0.113.100')]))
+  await flushPromises()
+  await button(wrapper, /^Follow/).trigger('click')
+  expect(texts(wrapper).slice(5)).toEqual(['info  link p0 up', 'info  wan0: up, 203.0.113.100'])
+  // The feed is of every line, whatever the page shows: a line the level hides says where the
+  // feed took up again as well as any other.
+  router.lose('logs')
+  router.push('logs', batch([line(46, 'apply links ops=1', LogLevel.DEBUG), line(47, 'link p0 down')]))
+  await flushPromises()
+  expect(texts(wrapper).slice(-2)).toEqual(['info  wan0: up, 203.0.113.100', 'info  link p0 down'])
+  // Two losses with a Pause between them: a mark ends what is shown and another begins what
+  // waits, and the next lines are about both.
+  router.lose('logs')
+  await button(wrapper, 'Pause').trigger('click')
+  router.lose('logs')
+  router.push('logs', batch([line(48, 'link p0 up')]))
+  await flushPromises()
+  await button(wrapper, /^Follow/).trigger('click')
+  expect(texts(wrapper).slice(-2)).toEqual(['info  link p0 down', 'info  link p0 up'])
+})
+
+test('a loss told while a question is on its way does not ask again', async () => {
+  const first = later<LogsResponse>()
+  const { wrapper, router } = await page((fake) => {
+    fake.logsNow = () => first.promise
+  })
+  // A router too busy to keep this reader up, and an answer that is slow to come: the page
+  // waits for the one answer. It is the router's own account, made after it said this.
+  router.push('logs', batch([LINES[2]!]))
+  router.lose('logs')
+  router.lose('logs')
+  await flushPromises()
+  expect(router.calls.logs).toHaveLength(1)
+  first.resolve(answer(LINES))
+  await flushPromises()
+  expect(router.calls.logs).toHaveLength(1)
+  expect(texts(wrapper)).toHaveLength(4)
+  expect(texts(wrapper)).not.toContain('Some lines were skipped here.')
+  // Following from there, a loss is marked as it always is.
+  router.lose('logs')
+  router.push('logs', batch([line(900, 'link p0 up')]))
+  await flushPromises()
+  expect(texts(wrapper).slice(3)).toEqual(['info  admin: login from 192.168.1.142', 'Some lines were skipped here.', 'info  link p0 up'])
+})
+
+test('a loss before a line newer than the answer is marked between them', async () => {
+  const { wrapper, router } = await page()
+  const debug = later<LogsResponse>()
+  router.logsNow = () => debug.promise
+  await level(wrapper, 'Debug').trigger('click')
+  router.lose('logs')
+  router.push('logs', batch([line(900, 'link p0 up')]))
+  debug.resolve(answer(LINES))
+  await flushPromises()
+  expect(router.calls.logs).toHaveLength(2)
+  expect(texts(wrapper).slice(3)).toEqual(['info  admin: login from 192.168.1.142', 'Some lines were skipped here.', 'info  link p0 up'])
 })
 
 test('Download saves the whole log whatever the filter', async () => {

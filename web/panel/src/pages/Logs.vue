@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 <!-- Copyright (C) 2026 Andrew Newton -->
 <script setup lang="ts">
-import { LogLevel, logMatches, type LogBatch, type LogLine, type Subscription } from '@openfeo/client'
+import { LOG_TEXT_BYTES, LogLevel, logMatches, logTextFits, type LogBatch, type LogLine, type Subscription } from '@openfeo/client'
 import { OfoBanner, OfoButton, OfoCode, OfoInput, OfoPageHeader, OfoSegmented, OfoSkeleton } from '@openfeo/ui'
 import { computed, inject, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 
@@ -20,8 +20,10 @@ import {
   PAGE_LINES,
   preceded,
   resumed,
+  settled,
   timeOfDay,
   TYPING_MS,
+  wentOffTop,
   writtenAt,
   type Clocks,
   type Row,
@@ -53,6 +55,8 @@ const level = ref<LogLevel>(LogLevel.INFO)
 const typed = ref('')
 /** The text the router was last asked for: the box's, once the typing paused. */
 const text = ref('')
+/** What is in the box is more than the router looks for. It is not asked for: the view stays the one last asked for. */
+const tooLong = computed(() => !logTextFits(typed.value.trim()))
 
 const matches = (line: LogLine): boolean => logMatches(line, level.value, text.value)
 
@@ -71,8 +75,12 @@ const failed = ref(false)
 const following = ref(true)
 /** What arrived while the view was held still. */
 const waiting = shallowRef<Row[]>([])
-/** Lines that arrived while a question was on its way, to be joined to its answer. */
-let pending: LogLine[] | null = null
+/**
+ * The lines that arrived while a question was on its way and that it asks for, to be joined
+ * to its answer. They are held as what waits is, within the same bound: a slow answer from a
+ * busy router does not grow them without end.
+ */
+let pending: Row[] | null = null
 /** Which question is the newest: an answer to an older one is to a filter since changed. */
 let asked = 0
 
@@ -82,9 +90,9 @@ function newer(now: Clocks): void {
   }
 }
 
-/** Show `next`; when lines went off the top to make room, the top says where they are. */
+/** Show `next`; when lines went to make room, the top says where they are. */
 function show(next: Row[]): void {
-  if (rows.value.length > 0 && next[0] !== rows.value[0] && lineCount(next) >= KEPT_LINES) {
+  if (wentOffTop(rows.value, next)) {
     earlier.value = true
   }
   rows.value = next
@@ -102,8 +110,10 @@ async function ask(): Promise<void> {
       return
     }
     newer({ uptimeMs: answer.uptimeMs, timeUnixMs: answer.timeUnixMs })
-    rows.value = joined(answer.lines, pending.filter(matches))
-    earlier.value = answer.earlier
+    const next = joined(answer.lines, pending)
+    rows.value = next
+    // Lines that went to keep within the bound are earlier lines too, whatever the answer said.
+    earlier.value = answer.earlier || lineCount(next) >= KEPT_LINES
     loaded.value = true
     failed.value = false
   } catch {
@@ -119,14 +129,19 @@ async function ask(): Promise<void> {
 
 function arrived(batch: LogBatch): void {
   newer({ uptimeMs: batch.uptimeMs, timeUnixMs: batch.timeUnixMs })
+  // What is chosen changes only with a new question, so a line is picked as it arrives.
+  const wanted = batch.lines.filter(matches)
   if (pending !== null) {
-    pending.push(...batch.lines)
+    pending = appended(pending, wanted)
     return
   }
   if (!loaded.value) {
     return
   }
-  const wanted = batch.lines.filter(matches)
+  const from = batch.lines[0]?.seq
+  if (from !== undefined) {
+    tookUp(from)
+  }
   if (following.value) {
     show(appended(rows.value, wanted))
   } else {
@@ -140,11 +155,29 @@ function arrived(batch: LogBatch): void {
   }
 }
 
+/**
+ * The feed gave lines again, the first numbered `from`. A mark at the end of what is held was
+ * made when a loss was told, before it was known what was lost: it stays only if lines are
+ * missing there. What waits may end in one, and so may what is shown while no line waits
+ * after it (a loss told before Pause, and another after).
+ */
+function tookUp(from: bigint): void {
+  if (waiting.value.length > 0) {
+    waiting.value = settled(waiting.value, from, newest(rows.value))
+  }
+  if (lineCount(waiting.value) === 0) {
+    rows.value = settled(rows.value, from)
+  }
+}
+
 /** The router skipped lines (this reader fell behind, or the socket was away). */
 function lost(): void {
   if (pending !== null) {
-    // The view is being made anyway: make it afresh, from the router's own account.
-    void ask()
+    // The answer on its way is the router's own account, made after the router said this.
+    // Nothing is asked again: under a router too busy to keep this reader up, each new
+    // question would be overtaken as the last was, and the page would never be shown. The
+    // mark waits with what is held, and stands if lines newer than the answer follow it.
+    pending = gapped(pending)
   } else if (loaded.value && following.value) {
     rows.value = gapped(rows.value)
   } else if (loaded.value) {
@@ -170,7 +203,7 @@ watch(typed, () => {
   clearTimeout(typing)
   typing = setTimeout(() => {
     const next = typed.value.trim()
-    if (next !== text.value) {
+    if (next !== text.value && logTextFits(next)) {
       text.value = next
       void ask()
     }
@@ -179,6 +212,12 @@ watch(typed, () => {
 
 /** Fetch the lines before the oldest one shown. The reader is looking back: the view holds still. */
 async function earlierLines(): Promise<void> {
+  if (pending !== null) {
+    // A question is on its way and its answer is a new page. Lines from before the oldest
+    // one of this page, picked by what that question asked for, would sit on top of the new
+    // page with a hole under them.
+    return
+  }
   const mine = asked
   following.value = false
   try {
@@ -280,13 +319,16 @@ onBeforeUnmount(() => {
     <div class="logs__tools">
       <span class="logs__show ofo-muted" aria-hidden="true">Show</span>
       <OfoSegmented label="Show" :options="LEVELS" :model-value="String(level)" @update:model-value="chose" />
-      <OfoInput v-model="typed" class="logs__filter" placeholder="Filter by text" aria-label="Filter the log by text" />
+      <OfoInput v-model="typed" class="logs__filter" placeholder="Filter by text" aria-label="Filter the log by text" :invalid="tooLong" />
       <span class="logs__actions">
         <OfoButton v-if="following" size="sm" @click="following = false">Pause</OfoButton>
         <OfoButton v-else size="sm" @click="follow">{{ held === 0 ? 'Follow' : `Follow (${held} new)` }}</OfoButton>
         <OfoButton size="sm" :disabled="downloading" @click="download">{{ downloading ? 'Downloading…' : 'Download' }}</OfoButton>
       </span>
     </div>
+    <OfoBanner v-if="tooLong" class="logs__long" tone="warn">
+      That is too long to look for: the router takes at most {{ LOG_TEXT_BYTES }} bytes of text.
+    </OfoBanner>
     <OfoBanner v-if="failed" class="logs__failed" tone="warn">
       The log could not be read from the router.
       <OfoButton size="sm" variant="ghost" @click="ask">Try again</OfoButton>
