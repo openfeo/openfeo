@@ -83,6 +83,24 @@ test('a gap is marked once', () => {
   expect(said(gapped([]))).toEqual(['gap'])
 })
 
+test('each mark on the page has a name of its own', () => {
+  const keys = (rows: Row[]) => rows.flatMap((row) => (row.kind === 'gap' ? [row.key] : []))
+  // A loss told while paused begins what waits, and twice over it begins it twice: on the
+  // page each mark is named for the line it comes after.
+  const shown = joined(lines(1, 2), [])
+  const once = resumed(shown, appended(gapped([]), lines(5)))
+  const twice = resumed(once, appended(gapped([]), lines(9)))
+  expect(said(twice)).toEqual([1, 2, 'gap', 5, 'gap', 9])
+  expect(keys(twice)).toEqual(['gap-after-2', 'gap-after-5'])
+  // One told while the answer was on its way, and then one while paused.
+  const answered = joined(lines(1, 2), appended(gapped([]), lines(5)))
+  expect(keys(answered)).toEqual(['gap-after-2'])
+  expect(keys(resumed(answered, appended(gapped([]), lines(9))))).toEqual(['gap-after-2', 'gap-after-5'])
+  // Before the first line of all there is no line to name it for, and still each has its own.
+  const first = joined([], appended(gapped([]), lines(5)))
+  expect(keys(resumed(first, appended(gapped([]), lines(9))))).toEqual(['gap-after-0', 'gap-after-5'])
+})
+
 test('what waited while paused goes after what is shown', () => {
   const shown = joined(lines(1, 2), [])
   expect(said(resumed(shown, appended([], lines(3, 4))))).toEqual([1, 2, 3, 4])

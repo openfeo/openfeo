@@ -25,6 +25,16 @@ export interface Clocks {
 }
 
 const row = (line: LogLine): Row => ({ kind: 'line', line })
+/** A mark that lines were skipped after the line numbered `after`. It is named for that line, so no two on a page share a name. */
+const mark = (after: bigint): Row => ({ kind: 'gap', key: `gap-after-${String(after)}` })
+
+/**
+ * `held`, about to go on the page after the line numbered `after`. A mark that begins it was
+ * made before it was known what it would follow: it is named again, for that line.
+ */
+function placed(held: Row[], after: bigint): Row[] {
+  return held[0]?.kind === 'gap' ? [mark(after), ...held.slice(1)] : held
+}
 
 /** The number of the newest line in `rows`; 0 when there is none. */
 export function newest(rows: Row[]): bigint {
@@ -65,7 +75,7 @@ export function joined(answer: LogLine[], live: Row[], kept = KEPT_LINES): Row[]
   }
   // A mark just before the first newer line: lines were skipped between the answer and it.
   const from = live[first - 1]?.kind === 'gap' ? first - 1 : first
-  return bounded([...answer.map(row), ...live.slice(from)], kept)
+  return bounded([...answer.map(row), ...placed(live.slice(from), last)], kept)
 }
 
 /** `rows` with `lines` after them: no line twice, and the oldest dropped beyond `kept`. */
@@ -77,7 +87,7 @@ export function appended(rows: Row[], lines: LogLine[], kept = KEPT_LINES): Row[
 
 /** `rows` with a mark at the end that lines were skipped here; never two marks together. */
 export function gapped(rows: Row[]): Row[] {
-  return rows.at(-1)?.kind === 'gap' ? rows : [...rows, { kind: 'gap', key: `gap-after-${String(newest(rows))}` }]
+  return rows.at(-1)?.kind === 'gap' ? rows : [...rows, mark(newest(rows))]
 }
 
 /**
@@ -95,7 +105,7 @@ export function resumed(shown: Row[], waiting: Row[], kept = KEPT_LINES): Row[] 
   }
   // A mark that begins what waited would stand beside one that ends what is shown.
   const after = shown.at(-1)?.kind === 'gap' && fresh[0]?.kind === 'gap' ? fresh.slice(1) : fresh
-  return after.length === 0 ? shown : bounded([...shown, ...after], kept)
+  return after.length === 0 ? shown : bounded([...shown, ...placed(after, last)], kept)
 }
 
 /** `rows` with `lines` before them: the ones older than the oldest shown, and no line twice. */
