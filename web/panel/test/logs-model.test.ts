@@ -16,16 +16,43 @@ const lines = (...seqs: number[]) => seqs.map((seq) => line(seq))
 /** A row's number, or `gap`. */
 const said = (rows: Row[]) => rows.map((row) => (row.kind === 'line' ? Number(row.line.seq) : 'gap'))
 
+/** What arrived while a question was on its way, as the page holds it. */
+const live = (...seqs: number[]) => appended([], lines(...seqs))
+
 test('a line that came by both roads is shown once', () => {
   // The page subscribes first and asks second: what arrives meanwhile may be in the answer too.
-  expect(said(joined(lines(38, 39, 40), lines(39, 40, 41)))).toEqual([38, 39, 40, 41])
-  expect(said(joined(lines(38, 40), lines(41, 43)))).toEqual([38, 40, 41, 43])
+  expect(said(joined(lines(38, 39, 40), live(39, 40, 41)))).toEqual([38, 39, 40, 41])
+  expect(said(joined(lines(38, 40), live(41, 43)))).toEqual([38, 40, 41, 43])
   // Nothing matched when the router looked: whatever came live was written after.
-  expect(said(joined([], lines(41, 42)))).toEqual([41, 42])
+  expect(said(joined([], live(41, 42)))).toEqual([41, 42])
   expect(said(joined(lines(38), []))).toEqual([38])
   expect(joined([], [])).toEqual([])
   // A slow answer and a busy router: the bound holds here too, and the newest are kept.
-  expect(said(joined(lines(1, 2, 3), lines(4, 5), 4))).toEqual([2, 3, 4, 5])
+  expect(said(joined(lines(1, 2, 3), live(4, 5), 4))).toEqual([2, 3, 4, 5])
+  // What arrives meanwhile is itself held within the bound, the newest kept, and the page is
+  // what it would have been had every line been held.
+  const held = appended(appended([], lines(4, 5, 6), 3), lines(7, 8), 3)
+  expect(said(held)).toEqual([6, 7, 8])
+  expect(said(joined(lines(1, 2, 3), held, 3))).toEqual([6, 7, 8])
+  expect(said(joined(lines(5, 6, 7), held, 3))).toEqual([6, 7, 8])
+})
+
+test('a loss told while the answer was on its way is marked where the answer does not reach', () => {
+  // The answer is the router's own account of every line up to its last one, made after the
+  // router said what it had skipped: a loss with nothing newer after it is no loss.
+  expect(said(joined(lines(38, 39, 40), gapped([])))).toEqual([38, 39, 40])
+  expect(said(joined(lines(38, 39, 40), appended(gapped(live(39)), lines(40))))).toEqual([38, 39, 40])
+  expect(said(joined(lines(38, 39, 40), gapped(live(39, 40))))).toEqual([38, 39, 40])
+  expect(said(joined([], gapped([])))).toEqual([])
+  // A line newer than the answer came after the loss: lines were skipped between the two.
+  expect(said(joined(lines(38, 39, 40), appended(gapped([]), lines(45))))).toEqual([38, 39, 40, 'gap', 45])
+  expect(said(joined(lines(38, 39, 40), appended(gapped(live(40)), lines(45))))).toEqual([38, 39, 40, 'gap', 45])
+  expect(said(joined([], appended(gapped([]), lines(45))))).toEqual(['gap', 45])
+  // A loss among the newer lines, or after them, keeps its place.
+  expect(said(joined(lines(38), appended(gapped(live(41)), lines(45))))).toEqual([38, 41, 'gap', 45])
+  expect(said(joined(lines(38), gapped(live(41))))).toEqual([38, 41, 'gap'])
+  // One mark for one loss, however the lines fall around it.
+  expect(said(joined(lines(38, 39), appended(gapped(appended(gapped(live(39)), lines(42))), lines(50))))).toEqual([38, 39, 'gap', 42, 'gap', 50])
 })
 
 test('lines are appended once, and the oldest go beyond the bound', () => {
@@ -54,6 +81,24 @@ test('a gap is marked once', () => {
   expect(new Set(keys).size).toBe(2)
   // Before any line, a mark says that the first lines were missed.
   expect(said(gapped([]))).toEqual(['gap'])
+})
+
+test('each mark on the page has a name of its own', () => {
+  const keys = (rows: Row[]) => rows.flatMap((row) => (row.kind === 'gap' ? [row.key] : []))
+  // A loss told while paused begins what waits, and twice over it begins it twice: on the
+  // page each mark is named for the line it comes after.
+  const shown = joined(lines(1, 2), [])
+  const once = resumed(shown, appended(gapped([]), lines(5)))
+  const twice = resumed(once, appended(gapped([]), lines(9)))
+  expect(said(twice)).toEqual([1, 2, 'gap', 5, 'gap', 9])
+  expect(keys(twice)).toEqual(['gap-after-2', 'gap-after-5'])
+  // One told while the answer was on its way, and then one while paused.
+  const answered = joined(lines(1, 2), appended(gapped([]), lines(5)))
+  expect(keys(answered)).toEqual(['gap-after-2'])
+  expect(keys(resumed(answered, appended(gapped([]), lines(9))))).toEqual(['gap-after-2', 'gap-after-5'])
+  // Before the first line of all there is no line to name it for, and still each has its own.
+  const first = joined([], appended(gapped([]), lines(5)))
+  expect(keys(resumed(first, appended(gapped([]), lines(9))))).toEqual(['gap-after-0', 'gap-after-5'])
 })
 
 test('what waited while paused goes after what is shown', () => {

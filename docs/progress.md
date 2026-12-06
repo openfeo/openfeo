@@ -513,6 +513,32 @@ could not fail on what its name claimed is named for what it shows. The seventh 
 standard library is in the binary and its notices are not in `/licences.txt` (#133), to be settled
 with the notices of the image as a whole.
 
+**2026-12-06, [#147](https://github.com/openfeo/openfeo/pull/147), M4 part 3c minors.** Six of
+the sixteen things the review of #135 left, and the rest filed. Text from outside reaches the log
+as it was sent (what the ISP's DHCP server says when it refuses a request, for one): the ring now
+writes as their escapes the characters a display does not show, the ones that turn the rest of a
+line round and the ones with no width among them, as it did control characters, so the Logs page
+and the downloaded file show a line as what it holds; and a line that was cut is within 16 KiB
+with the mark that says so. The 256 bytes a text to look for may have are
+in the schema and in SPEC §8.3; the client says the limit and counts as the router counts, held to
+it by its run in the lab; and the Logs page does not ask for a longer text, where it used to say
+the log could not be read and offer a Try again that could not work. On the same page, Earlier
+lines does nothing while the answer to a changed level or text is on its way, where it could put
+lines on top of the new page with a hole under them; the lines that arrive while a question is on
+its way are held within the page's own bound; and a loss told meanwhile no longer asks the
+question again, which under a router too busy to keep the page's reader up could keep the page
+from ever being shown. It waits as a mark, and stands where a line newer than the answer follows
+it. Found on the way: two marks of skipped lines could carry one name, by which the page keeps a
+row's place. Two older tests that listen for a line of the log, the DHCP client's and the
+applier's, no longer depend on which thread reached the line's call site first. Filed: a gRPC
+stream's place in the log (#136); Follow pressed while earlier lines are fetched (#137); the top
+of the page with a mark in view (#138); what the ring's bound counts (#139); the search under the
+ring's lock (#140); word of a loss and a joined batch (#141); a witness for the routes scenario
+that is not the cache (#142); when Routes is read again (#143); notifications lost to a full
+netlink buffer, which leave the monitor's cache stale and want mending before the router is lived
+with (#144); the client's lease listeners at a session's end (#145); and a backslash in a line
+(#146).
+
 ## Tooling and process
 
 **2026-11-01, [#11](https://github.com/openfeo/openfeo/pull/11).** A setup script that prepares an

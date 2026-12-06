@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 
 import { expect, test } from 'vitest'
 
-import { logMatches, LogLevel, memoryTokenStore, Router, RouteKind, type LogBatch } from '../src/index.js'
+import { LOG_TEXT_BYTES, logMatches, logTextFits, LogLevel, memoryTokenStore, Router, RouteKind, type LogBatch } from '../src/index.js'
 import { ManualTimers, scripted } from './scripted.js'
 
 function setup() {
@@ -59,6 +59,25 @@ test('the rule is held to the shared cases', () => {
     }
     expect(logMatches({ level, text: each.text }, wanted, each.contains), JSON.stringify(each)).toBe(each.matches)
   }
+})
+
+// The router refuses a text to look for that is longer than 256 bytes (SPEC §8.3), and counts
+// them as the wire carries them: whoever asks can know before asking.
+test('a text to look for fits in 256 bytes, counted as the router counts them', () => {
+  expect(LOG_TEXT_BYTES).toBe(256)
+  expect(logTextFits('')).toBe(true)
+  expect(logTextFits('a'.repeat(256))).toBe(true)
+  expect(logTextFits('a'.repeat(257))).toBe(false)
+  // Bytes, not letters: two for é, three for 台, four for 🍳.
+  expect(logTextFits('é'.repeat(128))).toBe(true)
+  expect(logTextFits(`a${'é'.repeat(128)}`)).toBe(false)
+  expect(logTextFits(`a${'台'.repeat(85)}`)).toBe(true)
+  expect(logTextFits(`aa${'台'.repeat(85)}`)).toBe(false)
+  expect(logTextFits('🍳'.repeat(64))).toBe(true)
+  expect(logTextFits(`${'🍳'.repeat(64)}a`)).toBe(false)
+  // Half of a pair is sent as the three bytes of the mark that stands for what cannot be said.
+  expect(logTextFits(`a${'\ud83c'.repeat(85)}`)).toBe(true)
+  expect(logTextFits(`aa${'\ud83c'.repeat(85)}`)).toBe(false)
 })
 
 test('logs asks with what it was given and answers the lines', async () => {

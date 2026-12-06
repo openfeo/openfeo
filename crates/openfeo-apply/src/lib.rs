@@ -273,6 +273,14 @@ mod tests {
         let _guard = tracing::subscriber::set_default(
             tracing_subscriber::registry().with(Announced(seen.clone())),
         );
+        // Once through first. `tracing` decides whether a log line's call site is on the first
+        // time any thread reaches it, by that thread's subscriber when this one is the only
+        // one there is: a call site that another test's thread reached first is off for this
+        // test too. After this the call site has been reached, and the cache is rebuilt from
+        // here, where the subscriber is.
+        Pass::default().op("add something first", Ok(()), |_| false);
+        tracing::callsite::rebuild_interest_cache();
+        seen.lock().unwrap().clear();
         let mut pass = Pass::default();
         pass.op(
             "add route default via 203.0.113.1 dev p0 proto 200 metric 10",
