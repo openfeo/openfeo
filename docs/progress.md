@@ -514,11 +514,12 @@ standard library is in the binary and its notices are not in `/licences.txt` (#1
 with the notices of the image as a whole.
 
 **2026-12-06, [#147](https://github.com/openfeo/openfeo/pull/147), M4 part 3c minors.** Six of
-the sixteen things the review of #135 left, and the rest filed. A device chooses the name it asks
-a lease under, and the router writes that name into its log: the ring now writes as their escapes
-the characters that turn the rest of a line round and the ones with no width, as it did control
-characters, so the Logs page and the downloaded file show a line as what it holds; and a line that
-was cut is within 16 KiB with the mark that says so. The 256 bytes a text to look for may have are
+the sixteen things the review of #135 left, and the rest filed. Text from outside reaches the log
+as it was sent (what the ISP's DHCP server says when it refuses a request, for one): the ring now
+writes as their escapes the characters a display does not show, the ones that turn the rest of a
+line round and the ones with no width among them, as it did control characters, so the Logs page
+and the downloaded file show a line as what it holds; and a line that was cut is within 16 KiB
+with the mark that says so. The 256 bytes a text to look for may have are
 in the schema and in SPEC §8.3; the client says the limit and counts as the router counts, held to
 it by its run in the lab; and the Logs page does not ask for a longer text, where it used to say
 the log could not be read and offer a Try again that could not work. On the same page, Earlier
