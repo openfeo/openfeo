@@ -181,6 +181,12 @@ watch(typed, () => {
 
 /** Fetch the lines before the oldest one shown. The reader is looking back: the view holds still. */
 async function earlierLines(): Promise<void> {
+  if (pending !== null) {
+    // A question is on its way and its answer is a new page. Lines from before the oldest
+    // one of this page, picked by what that question asked for, would sit on top of the new
+    // page with a hole under them.
+    return
+  }
   const mine = asked
   following.value = false
   try {

@@ -297,6 +297,30 @@ test('Earlier lines fetches the ones before', async () => {
   expect(button(wrapper, 'Follow').exists()).toBe(true)
 })
 
+test('Earlier lines does nothing while a question is on its way', async () => {
+  const { wrapper, router } = await page((fake) => {
+    fake.logsNow = () => answer(LINES, true)
+  })
+  // A level is chosen, and until its answer comes the page shows the lines of the old one.
+  const debug = later<LogsResponse>()
+  router.logsNow = (ask) => (ask.beforeSeq === undefined ? debug.promise : answer([line(30, 'link p0 up')]))
+  await level(wrapper, 'Debug').trigger('click')
+  await button(wrapper, 'Earlier lines').trigger('click')
+  await flushPromises()
+  // Lines before the old page's oldest, picked by the new level, would sit on top of the new
+  // page with a hole under them: they are not asked for, and the view is not held still.
+  expect(router.calls.logs.filter((ask) => ask.beforeSeq !== undefined)).toEqual([])
+  expect(button(wrapper, 'Pause').exists()).toBe(true)
+  debug.resolve(answer([line(60, 'apply links ops=3', LogLevel.DEBUG), line(61, 'link p0 down')], true))
+  await flushPromises()
+  expect(texts(wrapper)).toEqual(['debug apply links ops=3', 'info  link p0 down'])
+  // Once the answer is there, the lines before it are the ones before its own oldest.
+  await button(wrapper, 'Earlier lines').trigger('click')
+  await flushPromises()
+  expect(router.calls.logs.at(-1)).toEqual({ level: LogLevel.DEBUG, contains: '', limit: 200, beforeSeq: 60n })
+  expect(texts(wrapper)).toEqual(['info  link p0 up', 'debug apply links ops=3', 'info  link p0 down'])
+})
+
 test('at two thousand lines the page says where the rest is', async () => {
   const many = Array.from({ length: 2000 }, (_, n) => line(n + 100, `line ${String(n)}`))
   const { wrapper } = await page((fake) => {
