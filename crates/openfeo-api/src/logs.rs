@@ -534,6 +534,19 @@ mod tests {
         (api, token, guard)
     }
 
+    /// Has tracing ask this thread's listener again about every place that writes a line.
+    ///
+    /// tracing remembers, for each place, whether anyone listens there, and it settles that
+    /// the first time the place is reached. While one listener exists in the whole process
+    /// (this test's, of this thread), a place first reached on another thread is settled by
+    /// that thread's listener, which is none: another test serving its own API there is
+    /// enough. A line written at such a place is then dropped on this thread too. So a test
+    /// that holds that nothing was written goes once through what it measures, so that every
+    /// place on the way is known, calls this, and only then measures.
+    fn listening_to_every_place() {
+        tracing::callsite::rebuild_interest_cache();
+    }
+
     async fn pushed(ws: &mut Ws) -> LogBatch {
         loop {
             if let Some(server_msg::Body::Logs(batch)) = ws.msg().await.body {
@@ -566,11 +579,18 @@ mod tests {
     }
 
     /// SPEC §8.3 (M4 part 3c), the design's anti-goal: a log feed that feeds itself.
+    ///
+    /// A line goes once the whole way to its reader before the one that is measured, and
+    /// tracing is then made to ask this thread's listener about every place it knows again
+    /// ([`listening_to_every_place`]): without that the test could pass whatever sending wrote.
     #[tokio::test]
     async fn sending_the_log_writes_no_line() {
         let (api, token, _guard) = logged().await;
         let mut ws = api.ws_with(&token).await;
         ws.subscribe("logs", 0).await;
+        info!("a first line");
+        pushed(&mut ws).await;
+        listening_to_every_place();
         info!("one line");
         let batch = pushed(&mut ws).await;
         let sent = batch.lines[batch.lines.len() - 1].seq;
@@ -602,10 +622,18 @@ mod tests {
             .into_inner();
         // The stream is open; its feed takes its place in the log a moment after.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        info!("one line");
+        // As over the socket: once the whole way, and then every place is asked about again.
+        info!("a first line");
         let first = stream.next().await.unwrap().unwrap();
-        let Some(subscribe_response::Body::Logs(batch)) = first.body else {
-            panic!("not a batch of the log: {first:?}");
+        assert!(
+            matches!(first.body, Some(subscribe_response::Body::Logs(_))),
+            "not a batch of the log: {first:?}"
+        );
+        listening_to_every_place();
+        info!("one line");
+        let second = stream.next().await.unwrap().unwrap();
+        let Some(subscribe_response::Body::Logs(batch)) = second.body else {
+            panic!("not a batch of the log: {second:?}");
         };
         let sent = batch.lines[batch.lines.len() - 1].seq;
         assert_eq!(batch.lines[batch.lines.len() - 1].text, "one line");

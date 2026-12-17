@@ -896,6 +896,24 @@ mod tests {
             openfeo_config::Config::default(),
             openfeo_config::PortMap::default(),
         ));
+        // Once through first, into a file of its own. `tracing` decides whether a log line's
+        // call site is on the first time any thread reaches it, by that thread's subscriber
+        // when this one is the only one there is: a call site that another test's thread
+        // reached first is off for this test too. After this every call site on the way has
+        // been reached, and the cache is rebuilt from here, where the subscriber is.
+        publish(
+            "wan0",
+            MAC,
+            &dir.path().join("first.toml"),
+            &publisher,
+            Event::Bound {
+                lease: sample_lease(),
+                renewed: false,
+            },
+        )
+        .await;
+        tracing::callsite::rebuild_interest_cache();
+        let before = ring.newest();
         publish(
             "wan0",
             MAC,
@@ -907,7 +925,12 @@ mod tests {
             },
         )
         .await;
-        let lines = ring.tail(16);
+        // What was said from here on: the lines of the lease this test looks at.
+        let lines: Vec<String> = ring
+            .after(before, 16, usize::MAX)
+            .iter()
+            .map(|line| line.text.to_string())
+            .collect();
         let position = |needle: &str| {
             lines
                 .iter()
