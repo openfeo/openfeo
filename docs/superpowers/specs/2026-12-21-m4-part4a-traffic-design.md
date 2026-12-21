@@ -295,8 +295,14 @@ upload_kbit = 110000
   100 Gbit/s; outside that is a violation at its own path (`wans[0].shaping.download_kbit`).
 - Changing it interrupts nothing and restarts nothing, and the apply dialog says so.
 - `State` says each WAN's two speeds, so that a page that reads no config can draw a share.
-- "The line" of a throttle and of a share is the WAN that carries the IPv4 default route, or the
-  IPv6 one when there is no IPv4 default. Throttling needs both of that WAN's speeds.
+- **"The line"** of a throttle and of a share is one WAN, by one rule, worked out by the router
+  alone: the WAN that carries the IPv4 default route; when none does, the one that carries the
+  IPv6 default route; when none does, the configured WAN of the lowest priority (the reconcilers'
+  `active_wan`). Where two qualify, the lower priority. So a line that is down, redialling or
+  waiting for a lease is still the line, and its caps stay in the kernel.
+- `State` marks that WAN. The panel reads the mark and works nothing out: the dashboard's
+  `defaultWan`, which today is the IPv4 default or else the first WAN, becomes the marked one.
+- Throttling needs both of the line's speeds.
 
 ## Counting
 
@@ -344,6 +350,10 @@ table netdev openfeo_traffic {
   own place in the health record (`traffic`, beside `nft`). Forwarding waits for the firewall as
   it does today and does not wait for these: a router whose traffic tables were refused forwards,
   says it is degraded and counts nothing.
+- **What the kernel holds is a fact.** Health is looked at every five seconds and `State` is
+  pushed when the World changes, so health alone would tell a page late. The applier's outcome
+  (not yet applied, applied, or refused) is therefore a fact in the World, published when it
+  differs from the one before, and `State` reads it.
 - **M6's fast path.** A flow the flowtable carries passes neither hook's rules as written. M6's
   design has to keep the counters and the caps true, by its own choice of means (keeping a
   capped device's flows off the fast path and reading the flowtable's counters, or moving the
@@ -390,9 +400,13 @@ The reader:
   one batch a change, and puts them all back in the same batch that replaces the tables. A
   change to one device's cap leaves every other cap and every counter alone.
 - **Not in force.** A throttle whose line has no speed in one direction or the other stays
-  stored and listed, and says why. So does every throttle while the `traffic` subsystem is
-  degraded, since the router then cannot say what the kernel holds. It comes into force when the
-  reason goes.
+  stored and listed, and says why. So does every throttle while the applier's outcome is not
+  "applied": before the first pass after a start, and for as long as a batch stays refused,
+  since the router then cannot say what the kernel holds. It comes into force when the reason
+  goes.
+- **The moment between.** A throttle is said to be in force from its publication, and the kernel
+  has its cap in the pass that follows, well under a second later. "Never shown as holding" is
+  about a refusal, which the page hears of as soon as it happens, and not about that moment.
 - **When the line changes.** A new speed in the config, or another WAN taking the default route,
   works the caps out again.
 - **The bucket** is the kernel's default: one second of the rate. The first second of a cap, or
@@ -410,6 +424,8 @@ message WanState {
   // What the config says the line carries; absent when it does not say.
   optional uint32 line_download_kbit = 17;
   optional uint32 line_upload_kbit = 18;
+  // This WAN is "the line": the one a throttle is a share of. One WAN at most.
+  bool line = 19;
 }
 
 message State {
@@ -435,7 +451,7 @@ enum ThrottleIdle {
   THROTTLE_IDLE_UNSPECIFIED = 0;
   // The line's speed is not known in both directions.
   THROTTLE_IDLE_NO_LINE_SPEED = 1;
-  // The router could not give the kernel its caps (the `traffic` subsystem is degraded).
+  // The kernel does not have the caps: not yet since the router started, or it refused them.
   THROTTLE_IDLE_NOT_APPLIED = 2;
 }
 
@@ -493,10 +509,10 @@ message LiftThrottleResponse {}
 
 - A hardware address is written as the leases write it: six pairs of lowercase hex digits
   joined by colons. A call takes either case and answers in that form.
-- `ThrottleDevice` answers with the throttle as `State` will carry it. It refuses a hardware
-  address that is malformed or not one device's (a group address), a percent or a time out of
-  range, a 257th throttle, and a line whose speeds are not both known; each with a reason a page
-  can show. A device the router has never seen may be throttled.
+- `ThrottleDevice` answers with the throttle as `State` will carry it once applied. It refuses a
+  hardware address that is malformed or not one device's (a group address), a percent or a time
+  out of range, a 257th throttle, and a line whose speeds are not both known; each with a reason
+  a page can show. A device the router has never seen may be throttled.
 - `LiftThrottle` on a device with no throttle succeeds.
 - The topic `traffic` is pushed once a second and coalesced as `counters` is: the socket's writer
   holds at most one unsent push, and a newer one replaces it.
@@ -525,7 +541,34 @@ and in `docs/gaps.md`, as before.
 
 ## The Traffic page
 
-As the mockup, with what it left open:
+The mockup is not kept, so this is what it showed:
+
+```
+Traffic
+What each device is moving through the internet line now, heaviest first.
+
+[ Download 474.1 Mbit/s ]  [ Upload 101.1 Mbit/s ]  [ Devices 8        ]  [ Throttled 2        ]
+[ 53% of the line's 900 ]  [ 92% of the line's 110 ] [ seen in the last ]  [ 1 temporary ·     ]
+                                                     [ 5 minutes        ]  [ 1 permanent       ]
+
+[ Filter by name, address or MAC ]        A new throttle is [Temporary|Permanent] for [2] hours
+
+Device             Address        LAN    Down        Up         Throttle to a share of the line
+games-pc           192.168.1.57   lan0   412.6 ====  3.1 =      [10%][25%][50%][75%]
+ 02:00:00:00:00:57
+| nas              192.168.1.20   lan0   1.2 =       27.4 ===   [10%][25%][50%][75%]  [Lift]
+|  02:00:00:00:00:20   Held to 25% · 225 down / 27.5 up at most · 1 h 42 min left
+| tv (dimmed)      192.168.1.61   lan0   0           0          [10%][25%][50%][75%]  [Lift]
+|  02:00:00:00:00:61 · not seen for 3 h   Held to 10% · 90 down / 11 up at most · until lifted
+
+Down is what reaches a device from the internet, up is what it sends, in Mbit/s; the bar is its
+share of the line. Only what crosses the internet line is counted, not traffic between devices
+at home, and the panel itself is never throttled. A device is known by its hardware address,
+with both IPv4 and IPv6 counted. Devices behind an access point that does its own address
+translation show as that access point.
+```
+
+And what it left open:
 
 - **The rows** are every device in `traffic` joined by hardware address to the leases for its
   name and address ("none given" and a dash where there is no lease), with its LAN from
@@ -544,15 +587,20 @@ As the mockup, with what it left open:
   beneath it if it refuses. The pressed percent, the "Held to" line and the edge come from
   `State`, not from the click. Clicking another percent replaces the throttle; Lift calls
   `LiftThrottle`.
+- **A click on the percent already pressed** makes the throttle again with the choice above the
+  table as it now stands. That is the one click that turns a temporary throttle into a permanent
+  one, or starts its hours again, and a double click does no harm.
 - **The choice above the table** opens at Temporary, 2 hours, every time the page is opened.
   Hours are a whole number from 1 to 720.
 - **Time left** is counted down by the page against the router's clock, as the confirm countdown
   is, and shown to the minute.
 - **A throttle that is not in force** keeps its pressed percent and its Lift, and its line says
   why in place of the caps.
-- **No line speed.** The table, the rates and the filter work. The bars, the shares on the tiles
-  and the four buttons are absent, and one line above the table says that throttling needs the
-  line's speed, with a link to the WAN page.
+- **No line speed.** The table, the rates and the filter work. The bars and the shares on the
+  tiles are absent, and one line above the table says that throttling needs the line's speed,
+  with a link to the WAN page. A row with no throttle has no buttons. A row with one (the speed
+  was taken out after it was made) shows its four, disabled, with its own pressed, and its Lift
+  works.
 - **Nothing yet.** Before the first sample, skeletons; with no device seen, one sentence saying
   that nothing has crossed the line in the last five minutes.
 
@@ -692,8 +740,11 @@ Each is the author's, with what it costs if wrong.
    harness use a throttle of seconds.
 6. **At most 720 hours, and at most 256 throttles.** Cost: a longer temporary one has to be
    Permanent; a 257th device is refused.
-7. **"The line" is the WAN with the default route.** Cost: with two WANs of different speeds, a
-   device's cap follows whichever is active. M6 owns the better answer.
+7. **"The line" is the WAN with the default route, and with no default route the WAN of the
+   lowest priority**, said by the router and read by the panel. Cost: with two WANs of different
+   speeds a device's cap follows whichever is active, and M6 owns the better answer; the
+   dashboard's own rule for its WAN gives way to the router's, which with one WAN is the same
+   WAN.
 8. **Counters are read every second whether or not anyone is looking**, as the interface
    counters are. Cost: about a millisecond of the router's time a second, for ever. Reading only
    while watched would let a replaced table set a device's total back unseen.
@@ -739,3 +790,8 @@ Each is the author's, with what it costs if wrong.
 24. **While the router could not give the kernel its caps, no throttle is said to be in force**,
     though the ones from before the failure may still hold. Cost: the page understates for as
     long as the router is degraded; the other way it could say "held" of a device that is free.
+    For the moment between a click and the kernel having the cap, under a second, the page does
+    say "held".
+25. **A click on the percent already pressed makes the throttle again** with the choice above
+    the table. Cost: someone who expects a pressed button to switch off gets fresh hours and not
+    a lift; Lift is beside it. Switching off there would let a double click throttle and lift.
