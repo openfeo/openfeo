@@ -361,13 +361,17 @@ test('rows hold their places while the pointer is over the table or the focus is
   focus(wrapper.find('.traffic__filter'))
   await flushPromises()
   expect(order(wrapper)).toEqual([NAS, PHONE, GAMES, TV])
-  // The pointer alone holds it too, and lets it go; a device that is gone leaves no hole.
+  // The pointer alone holds it too. The phone is forgotten while it does: its row keeps its
+  // place with nothing moving, so that the rows beneath it are still under the pointer, and
+  // goes when the order is let go.
   await table.trigger('pointerenter')
   for (const read of reads(HOME, UPTIME_MS + 4000)) {
     router.push('traffic', read)
   }
   await flushPromises()
-  expect(order(wrapper)).toEqual([NAS, GAMES, TV])
+  expect(order(wrapper)).toEqual([NAS, PHONE, GAMES, TV])
+  expect(rowOf(wrapper, PHONE).findAll('.ofo-meter__value').map((value) => value.text())).toEqual(['0', '0'])
+  expect(rowOf(wrapper, GAMES).findAll('.ofo-meter__value').map((value) => value.text())).toEqual(['412.6', '3.1'])
   await table.trigger('pointerleave')
   expect(order(wrapper)).toEqual([GAMES, NAS, TV])
 })

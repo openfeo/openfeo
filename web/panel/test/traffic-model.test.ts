@@ -193,9 +193,28 @@ test('how long a device has been away is said by its largest unit', () => {
 test('rows keep the order they were held in, and a new device goes at the end', () => {
   const made = rows(read([[GAMES, 'lan0'], [NAS, 'lan0'], [TV, 'lan0'], [PHONE, 'lan0']]), null, null, lined(900, 110), UPTIME_MS)
   expect(macs(kept([TV, GAMES], made))).toEqual([TV, GAMES, NAS, PHONE])
-  // One that was held in place and is gone leaves no hole; with nothing held the rows are as given.
+  // One in the order that nobody remembers a row for has no place to keep; with nothing held the rows are as given.
   expect(macs(kept(['02:00:00:00:00:99', NAS], made))).toEqual([NAS, GAMES, TV, PHONE])
   expect(macs(kept([], made))).toEqual([GAMES, NAS, TV, PHONE])
+})
+
+test('a device that went while the order was held keeps its place, moving nothing', () => {
+  const before = rows(read([[GAMES, 'lan0'], [NAS, 'lan0'], [TV, 'lan0'], [PHONE, 'lan0']]), rated([[GAMES, 412.6, 3.1], [NAS, 4, 1]]), null, lined(900, 110), UPTIME_MS)
+  const last = new Map(before.map((row) => [row.mac, row]))
+  const order = before.map((row) => row.mac)
+  // The nas is forgotten: the rows beneath it are where they were, and it reads as nothing.
+  const now = before.filter((row) => row.mac !== NAS)
+  const held = kept(order, now, last)
+  expect(macs(held)).toEqual([GAMES, NAS, TV, PHONE])
+  const nas = held[1]!
+  expect([nas.downBps, nas.upBps, nas.downShare, nas.upShare]).toEqual([0, 0, 0, 0])
+  expect([nas.name, nas.lan]).toEqual([last.get(NAS)?.name, 'lan0'])
+  // The others are the rows of now, not what was remembered.
+  expect(held[0]).toBe(now[0])
+  // With no speed for the line there was no share, and there is none.
+  const plain = rows(read([[GAMES, 'lan0'], [NAS, 'lan0']]), rated([[NAS, 4, 1]]), null, lined(), UPTIME_MS)
+  const gone = kept([GAMES, NAS], [plain[0]!], new Map(plain.map((row) => [row.mac, row])))[1]!
+  expect([gone.downBps, 'downShare' in gone, 'upShare' in gone]).toEqual([0, false, false])
 })
 
 test('the filter reads names, addresses and MACs, in any case', () => {

@@ -148,11 +148,32 @@ export function ordered(rows: readonly DeviceRow[]): DeviceRow[] {
   })
 }
 
-/** `rows` in the order of the hardware addresses in `order`, with any that are not in it at the end, as they came. */
-export function kept(order: readonly string[], rows: readonly DeviceRow[]): DeviceRow[] {
-  const place = new Map(order.map((mac, at) => [mac, at]))
-  const held = rows.filter((row) => place.has(row.mac)).sort((a, b) => (place.get(a.mac) ?? 0) - (place.get(b.mac) ?? 0))
-  return [...held, ...rows.filter((row) => !place.has(row.mac))]
+/** A row as it was, with nothing moving: what a device that has gone keeps its place as. */
+function still(row: DeviceRow): DeviceRow {
+  const stopped: DeviceRow = { ...row, downBps: 0, upBps: 0 }
+  if (row.downShare !== undefined) {
+    stopped.downShare = 0
+  }
+  if (row.upShare !== undefined) {
+    stopped.upShare = 0
+  }
+  return stopped
+}
+
+/**
+ * `rows` in the order of the hardware addresses in `order`, with any that are not in it at the
+ * end, as they came. A device in `order` that has no row now keeps its place as `last` has it,
+ * with nothing moving: a row that left while the order was held would move every row beneath
+ * it up by one, under the pointer. One that `last` does not have either has no place to keep.
+ */
+export function kept(order: readonly string[], rows: readonly DeviceRow[], last: ReadonlyMap<string, DeviceRow> = new Map()): DeviceRow[] {
+  const now = new Map(rows.map((row) => [row.mac, row]))
+  const placed = new Set(order)
+  const held = order.flatMap((mac) => {
+    const gone = last.get(mac)
+    return now.get(mac) ?? (gone === undefined ? [] : still(gone))
+  })
+  return [...held, ...rows.filter((row) => !placed.has(row.mac))]
 }
 
 /**

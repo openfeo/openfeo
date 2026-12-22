@@ -47,14 +47,23 @@ const filter = ref('')
  * click land on another device. `null` while they are free to follow the traffic.
  */
 const held = ref<string[] | null>(null)
+/**
+ * The rows that order was taken from. A device the router forgets while the order is held
+ * keeps its place as it was here, with nothing moving, so that the rows beneath it stay where
+ * the pointer is.
+ */
+let heldFrom = new Map<string, DeviceRow>()
 const table = ref<HTMLElement | null>(null)
 let over = false
 let within = false
 function settle(): void {
   if (!over && !within) {
     held.value = null
-  } else {
-    held.value ??= ordered(all.value ?? []).map((row) => row.mac)
+    heldFrom = new Map()
+  } else if (held.value === null) {
+    const rows = ordered(all.value ?? [])
+    heldFrom = new Map(rows.map((row) => [row.mac, row]))
+    held.value = rows.map((row) => row.mac)
   }
 }
 function pointer(now: boolean): void {
@@ -82,7 +91,7 @@ function focusOut(event: FocusEvent): void {
 
 const shown = computed(() => {
   const rows = all.value ?? []
-  return filtered(held.value === null ? ordered(rows) : kept(held.value, rows), filter.value)
+  return filtered(held.value === null ? ordered(rows) : kept(held.value, rows, heldFrom), filter.value)
 })
 /** The rows as the table takes them, and each one's device for what a cell draws. */
 const cells = computed(() => shown.value.map((row) => ({ mac: row.mac, address: row.address, lan: row.lan })))
