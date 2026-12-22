@@ -69,6 +69,7 @@ across, the working answer lives in `additions.css` or in a component, as noted.
   `ofo-code--wrap` in `additions.css` wraps the line.
 - The design system's icon list has none for routes, ports or logs. The navigation uses
   Lucide's `route`, `ethernet-port` and `file-text`, as the mockup the maintainer approved did.
+  Nor one for who is using the line: Traffic uses Lucide's `gauge`.
 - A second mark for a table's row, and a way to dim one. `ofo-table__row--held` in
   `additions.css` is the oxide edge a new lease has, for a device held to a share of the line;
   `ofo-table__row--away` mutes the text of a row that is listed without being current (a held

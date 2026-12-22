@@ -14,6 +14,7 @@ import {
   LogsResponseSchema,
   RouterError,
   SessionSchema,
+  ThrottleSchema,
   type Applied,
   type Config,
   type ConfigView,
@@ -32,6 +33,7 @@ import {
   type SessionEnd,
   type State,
   type Subscription,
+  type Throttle,
   type Traffic,
   type Validation,
 } from '@openfeo/client'
@@ -114,6 +116,12 @@ export class FakeRouter implements PanelRouter {
   changeRefusal: RouterError | null = null
   /** The refusal `reboot` throws, when it does. */
   rebootRefusal: RouterError | null = null
+  /** What `getTraffic` answers: a read, nothing (the router has none yet), or the refusal it throws. */
+  trafficNow: Traffic | undefined | RouterError = undefined
+  /** What `throttleDevice` answers: the throttle as it was asked (`null`), another, or the refusal it throws. */
+  throttleAnswer: Throttle | RouterError | null = null
+  /** The refusal `liftThrottle` throws, when it does. */
+  liftRefusal: RouterError | null = null
   /** Calls that wait until a test lets them go, by name. */
   readonly #held = new Map<string, ReturnType<typeof held<void>>>()
 
@@ -136,6 +144,11 @@ export class FakeRouter implements PanelRouter {
     dumpRoutes: 0,
     /** Each call for the log, as it was asked. */
     logs: [] as LogsAsk[],
+    getTraffic: 0,
+    /** Each throttle asked for: whose, the share, and the seconds (0 for until lifted). */
+    throttled: [] as [mac: string, percent: number, secs: number][],
+    /** Each lift asked for, by the device's hardware address. */
+    lifted: [] as string[],
   }
   readonly listening: Listening[] = []
   readonly #connectionListeners = new Set<(connection: Connection) => void>()
@@ -283,6 +296,33 @@ export class FakeRouter implements PanelRouter {
     return await answer
   }
 
+  async getTraffic(): Promise<Traffic | undefined> {
+    this.calls.getTraffic += 1
+    const known = this.trafficNow
+    await this.#held.get('getTraffic')?.promise
+    if (known instanceof RouterError) {
+      throw known
+    }
+    return known
+  }
+
+  async throttleDevice(mac: string, percent: number, secs: number): Promise<Throttle> {
+    this.calls.throttled.push([mac, percent, secs])
+    await this.#held.get('throttleDevice')?.promise
+    if (this.throttleAnswer instanceof RouterError) {
+      throw this.throttleAnswer
+    }
+    return this.throttleAnswer ?? create(ThrottleSchema, { mac, percent })
+  }
+
+  async liftThrottle(mac: string): Promise<void> {
+    this.calls.lifted.push(mac)
+    await this.#held.get('liftThrottle')?.promise
+    if (this.liftRefusal !== null) {
+      throw this.liftRefusal
+    }
+  }
+
   subscribe(topic: 'state', onPush: (state: State) => void): Subscription
   subscribe(topic: 'leases', onPush: (leases: Leases) => void): Subscription
   subscribe(topic: 'counters', onPush: (counters: Counters) => void): Subscription
@@ -358,7 +398,9 @@ export class FakeRouter implements PanelRouter {
   }
 
   /** Make calls of one kind wait until the returned function is called. */
-  holdCall(name: 'config' | 'validate' | 'apply' | 'confirm' | 'revert' | 'history' | 'changePassword' | 'reboot' | 'dumpRoutes' | 'logs'): () => void {
+  holdCall(
+    name: 'config' | 'validate' | 'apply' | 'confirm' | 'revert' | 'history' | 'changePassword' | 'reboot' | 'dumpRoutes' | 'logs' | 'getTraffic' | 'throttleDevice' | 'liftThrottle',
+  ): () => void {
     const gate = held<void>()
     this.#held.set(name, gate)
     return () => {

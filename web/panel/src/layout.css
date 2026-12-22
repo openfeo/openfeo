@@ -170,6 +170,80 @@ body {
   line-height: 20px;
 }
 
+/* The Traffic page: the tiles, what narrows the table and what a new throttle is in a row
+   above it, and in the last column a row's controls with what is said of it beneath them. */
+.traffic__tiles {
+  margin-bottom: var(--space-4);
+}
+
+.traffic__tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-5);
+  margin-bottom: var(--space-4);
+}
+
+.traffic__filter {
+  width: 280px;
+  max-width: 100%;
+}
+
+.traffic__choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.traffic__hours {
+  width: 64px;
+}
+
+/* What is wrong with the hours, on a line of its own under the choice. */
+.traffic__problem {
+  flex-basis: 100%;
+}
+
+.traffic__waiting {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.traffic__mac {
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.traffic__do {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.traffic__held,
+.traffic__refused {
+  margin-top: var(--space-1);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.traffic__noline,
+.traffic__help {
+  margin: 0 0 var(--space-4);
+  max-width: 80ch;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.traffic__help {
+  margin: var(--space-4) 0 0;
+}
+
 /* The link from a card's head to the page that has the rest. */
 .dash__more {
   font-size: 13px;

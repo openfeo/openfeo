@@ -729,3 +729,8 @@ test('a disabled control says nothing and keeps what is pressed', async () => {
   }
   expect(choice.emitted('update:modelValue')).toBeUndefined()
 })
+
+test('the icon Traffic is found by is there', () => {
+  const icon = mount(OfoIcon, { props: { name: 'gauge' } })
+  expect(icon.element.childElementCount).toBeGreaterThan(0)
+})

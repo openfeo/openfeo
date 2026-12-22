@@ -7,13 +7,16 @@
 // counters; the panel asks for the WANs' when it opens and carries on from the live samples,
 // so a chart is drawn back to before the page was. The router says its uptime only when its
 // state changes, and its wall clock only with a lease table, so the clocks that count on from
-// there are kept here too.
+// there are kept here too. Every device's counters are another matter: the router sends them
+// each second to whoever asks, so they are followed only while a page shows them.
 
 import {
+  deviceRates as deviceRatesOf,
   rates as ratesOf,
   samplesOf,
   type Connection,
   type Counters,
+  type DeviceRate,
   type Event,
   type Leases,
   type LinkHistory,
@@ -21,6 +24,7 @@ import {
   type LinkSample,
   type State,
   type Subscription,
+  type Traffic,
 } from '@openfeo/client'
 import { computed, ref, shallowRef, type ComputedRef, type InjectionKey, type Ref } from 'vue'
 
@@ -59,6 +63,12 @@ export interface LiveData {
   counters: Ref<Counters | null>
   /** The most recent events, newest first: as many as the router keeps. */
   events: Ref<Event[]>
+  /** Every device's counters as the router last read them; `null` while nothing follows them, and until the first read. */
+  traffic: Ref<Traffic | null>
+  /** The rate of each device by its hardware address; `null` until there have been two reads. */
+  deviceRates: Ref<Map<string, DeviceRate> | null>
+  /** Follow `traffic` while something shows it; the answer stops following. */
+  followTraffic(): () => void
   connection: Ref<Connection>
   /** When the connection was lost, while it is. */
   lostAt: Ref<Date | null>
@@ -96,6 +106,8 @@ export function useLive(router: PanelRouter): LiveData {
   const conntrack = ref<{ count: number; max: number } | null>(null)
   const counters = shallowRef<Counters | null>(null)
   const events = ref<Event[]>([])
+  const traffic = shallowRef<Traffic | null>(null)
+  const deviceRates = shallowRef<Map<string, DeviceRate> | null>(null)
   const connection = ref<Connection>(router.connection)
   const lostAt = ref<Date | null>(null)
   const restarting = ref<Date | null>(null)
@@ -235,6 +247,62 @@ export function useLive(router: PanelRouter): LiveData {
     keep(sample)
   }
 
+  // ---- Who is using the line ----
+
+  /** How many are showing the devices' counters. */
+  let followers = 0
+  let trafficSubscription: Subscription | undefined
+  /** The read before the last, which a rate is made with. */
+  let earlier: Traffic | undefined
+
+  function read(next: Traffic): void {
+    if (earlier !== undefined) {
+      deviceRates.value = new Map(deviceRatesOf(earlier, next).map((rate) => [rate.mac, rate]))
+    }
+    earlier = next
+    traffic.value = next
+  }
+
+  /** What was read is dropped: nothing is shown of it, and no rate is made across the time since. */
+  function forgetTraffic(): void {
+    earlier = undefined
+    traffic.value = null
+    deviceRates.value = null
+  }
+
+  function followTraffic(): () => void {
+    followers += 1
+    if (followers === 1) {
+      trafficSubscription = router.subscribe('traffic', read)
+      // The first push is up to a second away: the page is given what the router has now.
+      const subscription = trafficSubscription
+      router.getTraffic().then(
+        (now) => {
+          // Unless a push came first, or the page has gone (and perhaps come back) since.
+          if (now !== undefined && trafficSubscription === subscription && traffic.value === null) {
+            read(now)
+          }
+        },
+        () => {
+          // The pushes will say.
+        },
+      )
+    }
+    let following = true
+    return () => {
+      if (!following) {
+        return
+      }
+      following = false
+      followers -= 1
+      if (followers === 0) {
+        trafficSubscription?.close()
+        trafficSubscription = undefined
+        forgetTraffic()
+      }
+    }
+  }
+
   function listenToEvents(): void {
     eventsSubscription = router.subscribe(
       'events',
@@ -276,6 +344,8 @@ export function useLive(router: PanelRouter): LiveData {
       conntrack.value = null
       counters.value = null
       previous = undefined
+      // And so do the devices': who is listed and what each is moving are of a moment ago.
+      forgetTraffic()
     }
   }
 
@@ -290,6 +360,9 @@ export function useLive(router: PanelRouter): LiveData {
     conntrack,
     counters,
     events,
+    traffic,
+    deviceRates,
+    followTraffic,
     connection,
     lostAt,
     restarting,

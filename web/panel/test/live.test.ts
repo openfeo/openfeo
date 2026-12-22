@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Andrew Newton
 
-import { create, ErrorCode, LeasesSchema, LinkHistorySchema, RouterError, type LinkHistory } from '@openfeo/client'
+import { create, ErrorCode, LeasesSchema, LinkHistorySchema, RouterError, TrafficSchema, type LinkHistory, type Traffic } from '@openfeo/client'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { useLive } from '../src/live'
@@ -368,5 +368,130 @@ test('restarting is forgotten once the socket is open again after it was lost', 
   // Back, with the session it had: the router did not restart after all, or is long back.
   router.setConnection('open')
   expect(live.restarting.value).toBeNull()
+  live.stop()
+})
+
+// ---- Who is using the line: followed only while something shows it ----
+
+const NAS = '02:00:00:00:00:20'
+
+/** One read of the devices' counters: the nas, `secs` after the router started, having moved a megabyte a second down. */
+function read(secs: number): Traffic {
+  return create(TrafficSchema, {
+    monotonicMs: BigInt(secs) * 1_000n,
+    devices: [{ mac: NAS, lan: 'lan0', downBytes: BigInt(secs) * 1_000_000n, upBytes: BigInt(secs) * 125_000n, seenMonotonicMs: BigInt(secs) * 1_000n }],
+  })
+}
+
+test('traffic is followed while something shows it, and forgotten when the last leaves', () => {
+  const { router, live } = started()
+  // Nobody is listed a device's counters each second for a page that is not open.
+  expect(router.open('traffic')).toHaveLength(0)
+  expect([live.traffic.value, live.deviceRates.value]).toEqual([null, null])
+  const first = live.followTraffic()
+  const second = live.followTraffic()
+  // One subscription, however many show it.
+  expect(router.open('traffic')).toHaveLength(1)
+  router.push('traffic', read(100))
+  expect(live.traffic.value?.monotonicMs).toBe(100_000n)
+  // One read is no rate; two are.
+  expect(live.deviceRates.value).toBeNull()
+  router.push('traffic', read(101))
+  expect(live.traffic.value?.monotonicMs).toBe(101_000n)
+  expect(live.deviceRates.value?.get(NAS)).toEqual({ mac: NAS, downBitsPerSec: 8_000_000, upBitsPerSec: 1_000_000 })
+  first()
+  // Leaving twice is leaving once: the other is still shown.
+  first()
+  expect(router.open('traffic')).toHaveLength(1)
+  expect(live.traffic.value).not.toBeNull()
+  second()
+  expect(router.open('traffic')).toHaveLength(0)
+  expect([live.traffic.value, live.deviceRates.value]).toEqual([null, null])
+  // And the next to come starts afresh: no rate is made across the time nobody looked.
+  const third = live.followTraffic()
+  router.push('traffic', read(500))
+  expect(live.deviceRates.value).toBeNull()
+  third()
+  live.stop()
+})
+
+test('the first read is asked for at once, and one that was pushed first is not replaced by it', async () => {
+  const { router, live } = started()
+  router.trafficNow = read(100)
+  const leave = live.followTraffic()
+  expect(router.calls.getTraffic).toBe(1)
+  await answered()
+  expect(live.traffic.value?.monotonicMs).toBe(100_000n)
+  // The push a second later makes the first rate with it.
+  router.push('traffic', read(101))
+  expect(live.deviceRates.value?.get(NAS)?.downBitsPerSec).toBe(8_000_000)
+  leave()
+
+  // The answer is slow and a push comes first: the older read does not take its place.
+  const release = router.holdCall('getTraffic')
+  const again = live.followTraffic()
+  router.push('traffic', read(200))
+  release()
+  await answered()
+  expect(live.traffic.value?.monotonicMs).toBe(200_000n)
+  again()
+
+  // An answer that comes after the page was left is not kept.
+  const hold = router.holdCall('getTraffic')
+  live.followTraffic()()
+  hold()
+  await answered()
+  expect(live.traffic.value).toBeNull()
+  live.stop()
+})
+
+test('a router with no read to give, or that refuses, leaves the page waiting for the first push', async () => {
+  const { router, live } = started()
+  const leave = live.followTraffic()
+  await answered()
+  expect(live.traffic.value).toBeNull()
+  leave()
+  router.trafficNow = new RouterError(ErrorCode.UNAVAILABLE, 'the router is restarting')
+  const again = live.followTraffic()
+  await answered()
+  expect(live.traffic.value).toBeNull()
+  router.push('traffic', read(100))
+  expect(live.traffic.value?.monotonicMs).toBe(100_000n)
+  again()
+  live.stop()
+})
+
+test('a lost connection stops the devices’ numbers, and they start afresh after', () => {
+  const { router, live } = started()
+  const leave = live.followTraffic()
+  router.push('traffic', read(100))
+  router.push('traffic', read(101))
+  expect(live.deviceRates.value).not.toBeNull()
+  router.setConnection('reconnecting')
+  // A rate left on screen would read as though still true, and so would a list of who is here.
+  expect([live.traffic.value, live.deviceRates.value]).toEqual([null, null])
+  router.setConnection('open')
+  router.push('traffic', read(160))
+  expect(live.traffic.value?.monotonicMs).toBe(160_000n)
+  // No rate is made across the gap.
+  expect(live.deviceRates.value).toBeNull()
+  router.push('traffic', read(161))
+  expect(live.deviceRates.value?.get(NAS)?.downBitsPerSec).toBe(8_000_000)
+  leave()
+  live.stop()
+})
+
+test('a router that started again gives no rate for that second', () => {
+  const { router, live } = started()
+  const leave = live.followTraffic()
+  router.push('traffic', read(100))
+  router.push('traffic', read(101))
+  // Its boot clock and its counters begin again.
+  router.push('traffic', read(3))
+  expect(live.traffic.value?.monotonicMs).toBe(3_000n)
+  expect(live.deviceRates.value?.size).toBe(0)
+  router.push('traffic', read(4))
+  expect(live.deviceRates.value?.get(NAS)?.downBitsPerSec).toBe(8_000_000)
+  leave()
   live.stop()
 })

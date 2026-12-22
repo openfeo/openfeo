@@ -27,9 +27,19 @@ test('the sidebar lists the dashboard, then Network with its pages in the order 
   const { wrapper, errors } = await panelAt('/')
   const nav = wrapper.find('nav.ofo-nav')
   // In the order they stand: an item, the group's name, its two items.
-  expect(nav.findAll('.ofo-nav__item, .ofo-nav__group').map((entry) => entry.text())).toEqual(['Dashboard', 'Network', 'WAN', 'LAN & DHCP', 'Leases', 'Firewall', 'DNS', 'Routes', 'Router', 'Ports', 'Logs', 'System'])
-  expect(nav.findAll('.ofo-nav__item').map((item) => item.attributes('href'))).toEqual(['/', '/wan', '/lan', '/leases', '/firewall', '/dns', '/routes', '/ports', '/logs', '/system'])
+  expect(nav.findAll('.ofo-nav__item, .ofo-nav__group').map((entry) => entry.text())).toEqual(['Dashboard', 'Network', 'WAN', 'LAN & DHCP', 'Leases', 'Traffic', 'Firewall', 'DNS', 'Routes', 'Router', 'Ports', 'Logs', 'System'])
+  expect(nav.findAll('.ofo-nav__item').map((item) => item.attributes('href'))).toEqual(['/', '/wan', '/lan', '/leases', '/traffic', '/firewall', '/dns', '/routes', '/ports', '/logs', '/system'])
   expect(nav.findAll('.ofo-nav__group').map((group) => group.text())).toEqual(['Network', 'Router'])
+  expect(errors).toEqual([])
+})
+
+test('Traffic is between Leases and Firewall', async () => {
+  const { wrapper, errors } = await panelAt('/traffic')
+  const items = wrapper.findAll('nav.ofo-nav .ofo-nav__item').map((item) => item.text())
+  expect(items.slice(items.indexOf('Leases'), items.indexOf('Firewall') + 1)).toEqual(['Leases', 'Traffic', 'Firewall'])
+  expect(wrapper.find('h1').text()).toBe('Traffic')
+  // It is a view with things to do at once: nothing of it waits in the draft, so it has no save bar.
+  expect(wrapper.find('.ofo-savebar').exists()).toBe(false)
   expect(errors).toEqual([])
 })
 
@@ -43,6 +53,7 @@ test('the entry of the page being shown is the current one', async () => {
   expect(current((await panelAt('/wan')).wrapper)).toEqual(['WAN'])
   expect(current((await panelAt('/lan/lan0')).wrapper)).toEqual(['LAN & DHCP'])
   expect(current((await panelAt('/leases')).wrapper)).toEqual(['Leases'])
+  expect(current((await panelAt('/traffic')).wrapper)).toEqual(['Traffic'])
   expect(current((await panelAt('/firewall')).wrapper)).toEqual(['Firewall'])
   expect(current((await panelAt('/dns')).wrapper)).toEqual(['DNS'])
   expect(current((await panelAt('/routes')).wrapper)).toEqual(['Routes'])
