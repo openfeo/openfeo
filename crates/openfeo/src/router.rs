@@ -747,7 +747,7 @@ impl Appliers {
                 world,
                 desired_nft.forwarding,
             ))?,
-            Subsystem::Netlink | Subsystem::Config | Subsystem::Supervisor => {
+            Subsystem::Netlink | Subsystem::Traffic | Subsystem::Config | Subsystem::Supervisor => {
                 openfeo_apply::Report::default()
             }
         };

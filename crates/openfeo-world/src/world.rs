@@ -14,8 +14,8 @@ use std::net::IpAddr;
 use ipnet::{IpNet, Ipv6Net};
 
 use crate::{
-    Dhcp4Fact, KernelRoute, LeaseFact, MacAddr, PendingFact, PppoeFact, TimeFact, WanDhcp6Fact,
-    WanIpv6Fact,
+    Dhcp4Fact, HoldFact, KernelRoute, LeaseFact, MacAddr, PendingFact, PppoeFact, TimeFact,
+    TrafficApplied, WanDhcp6Fact, WanIpv6Fact,
 };
 
 /// What the netlink monitor knows about one interface (SPEC §7.1: link state is a fact).
@@ -112,6 +112,12 @@ pub struct World {
     /// A change of config that is applied and not yet confirmed (SPEC §5.5); the keeper of the
     /// config sets it.
     pub pending: Option<Arc<PendingFact>>,
+    /// The devices held to a share of the line, by hardware address (SPEC §7.5); the task that
+    /// keeps `/state/throttles.toml` writes them.
+    pub holds: Arc<BTreeMap<MacAddr, HoldFact>>,
+    /// Whether the kernel has the traffic tables and the caps these facts call for; the applier
+    /// writes it.
+    pub traffic_applied: TrafficApplied,
 }
 
 impl World {
@@ -134,6 +140,8 @@ impl World {
             addresses: Arc::new(BTreeSet::new()),
             wan_status: Arc::new(BTreeMap::new()),
             pending: None,
+            holds: Arc::new(BTreeMap::new()),
+            traffic_applied: TrafficApplied::NotYet,
         }
     }
 
@@ -198,6 +206,17 @@ mod tests {
             Some("lease expired")
         );
         assert_eq!(world.wan_status.len(), 1);
+    }
+
+    #[test]
+    fn a_new_world_holds_no_device_and_has_not_heard_from_the_traffic_tables() {
+        let world = World::new(Config::default(), PortMap::default());
+        assert!(world.holds.is_empty());
+        assert_eq!(world.traffic_applied, crate::TrafficApplied::NotYet);
+        assert_eq!(
+            crate::TrafficApplied::default(),
+            crate::TrafficApplied::NotYet
+        );
     }
 
     #[test]
