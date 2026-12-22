@@ -16,6 +16,7 @@ import {
   OfoIcon,
   OfoInput,
   OfoInterfaceCard,
+  OfoMeter,
   OfoNav,
   OfoPageHeader,
   OfoPortStrip,
@@ -614,4 +615,117 @@ test('the icons the views are found by are there', () => {
     const icon = mount(OfoIcon, { props: { name } })
     expect(icon.element.childElementCount, name).toBeGreaterThan(0)
   }
+})
+
+// --- who is using the line: a meter, a chart's rules, a control that fits a row ----------------
+
+test("a meter's bar is its share and no wider than the track", () => {
+  const meter = mount(OfoMeter, { props: { value: '412.6', share: 0.46, label: '46% of the line' } })
+  expect(meter.classes()).toEqual(['ofo-meter'])
+  expect(meter.find('.ofo-meter__value').text()).toBe('412.6')
+  const bar = meter.find('svg.ofo-meter__bar')
+  // The bar says its share to one who cannot see it.
+  expect([bar.attributes('role'), bar.attributes('aria-label')]).toEqual(['img', '46% of the line'])
+  expect(bar.attributes('viewBox')).toBe('0 0 100 4')
+  expect(bar.find('rect.ofo-meter__track').attributes('width')).toBe('100')
+  expect(bar.find('rect.ofo-meter__fill').attributes('width')).toBe('46')
+  // More than the whole line is the whole track; less than nothing, and no number, are none of it.
+  const widths = [1, 1.7, 0, -0.2, Number.NaN, 0.004].map((share) =>
+    mount(OfoMeter, { props: { value: '1', share, label: 'a share' } }).find('rect.ofo-meter__fill').attributes('width'),
+  )
+  expect(widths).toEqual(['100', '100', '0', '0', '0', '0.4'])
+  // The share is an attribute of the picture: the page's policy allows no style attribute.
+  expect(meter.html()).not.toMatch(/style=/)
+})
+
+test('a meter with no share has no bar', () => {
+  const meter = mount(OfoMeter, { props: { value: '3.1', label: 'no line speed' } })
+  expect(meter.find('.ofo-meter__value').text()).toBe('3.1')
+  expect(meter.find('svg').exists()).toBe(false)
+})
+
+const BUSY_HOUR = {
+  title: 'wan0',
+  label: 'Download and upload on wan0 over the last hour',
+  runs: [[
+    { at: 0, rx: 100, tx: 10 },
+    { at: 3600, rx: 918.2, tx: 104 },
+  ]],
+  from: 0,
+  to: 3600,
+  unit: 'Mbit/s',
+  now: { rx: '918.2', tx: '104' },
+}
+
+test('a rule inside the scale is drawn with its label and one outside is not', () => {
+  const chart = mount(OfoChart, {
+    props: {
+      ...BUSY_HOUR,
+      rules: [
+        { value: 900, label: 'the line, 900 down' },
+        { value: 1100, label: 'above the scale' },
+        { value: 0, label: 'nothing' },
+        { value: 1000, label: 'the top itself' },
+      ],
+    },
+  })
+  const rules = chart.findAll('.ofo-chart__plot svg g.rule')
+  expect(rules.map((rule) => rule.find('text').text())).toEqual(['the line, 900 down', 'the top itself'])
+  // Level across the whole plot (672 of a box 720 wide), at the value's height on a scale of 1000.
+  const line = rules[0]?.find('line')
+  expect([line?.attributes('x1'), line?.attributes('x2'), line?.attributes('y1'), line?.attributes('y2')]).toEqual(['0', '672', '30.4', '30.4'])
+  expect(rules[1]?.find('line').attributes('y1')).toBe('12')
+  expect(chart.html()).not.toMatch(/style=/)
+  // A chart given no rules has none.
+  expect(mount(OfoChart, { props: BUSY_HOUR }).find('g.rule').exists()).toBe(false)
+})
+
+test('the scale is the data’s and a rule does not stretch it', () => {
+  const quiet = mount(OfoChart, {
+    props: {
+      ...BUSY_HOUR,
+      runs: [[
+        { at: 0, rx: 12, tx: 1 },
+        { at: 3600, rx: 38.2, tx: 4 },
+      ]],
+      rules: [{ value: 900, label: 'the line, 900 down' }],
+    },
+  })
+  // A quiet hour is drawn to its own scale, where a line of 900 has no place.
+  expect(quiet.findAll('g.axis text.ofo-chart__level').map((text) => text.text())).toEqual(['0', '12.5', '25', '37.5', '50'])
+  expect(quiet.find('g.rule').exists()).toBe(false)
+})
+
+const SHARES = [
+  { value: '10', label: '10%' },
+  { value: '25', label: '25%' },
+  { value: '50', label: '50%' },
+  { value: '75', label: '75%' },
+]
+
+test('a click on the pressed option is still said', async () => {
+  const choice = mount(OfoSegmented, { props: { label: 'Throttle nas', modelValue: '25', options: SHARES, small: true } })
+  expect(choice.classes()).toEqual(['ofo-seg', 'ofo-seg--sm'])
+  const buttons = choice.findAll('button')
+  expect(buttons.map((button) => button.attributes('aria-pressed'))).toEqual(['false', 'true', 'false', 'false'])
+  await buttons[1]?.trigger('click')
+  await buttons[1]?.trigger('click')
+  await buttons[3]?.trigger('click')
+  expect(choice.emitted('update:modelValue')).toEqual([['25'], ['25'], ['75']])
+  // With nothing chosen, nothing is pressed, and any of them can be.
+  await choice.setProps({ modelValue: '' })
+  expect(choice.findAll('button').map((button) => button.attributes('aria-pressed'))).toEqual(['false', 'false', 'false', 'false'])
+  expect(choice.findAll('button').every((button) => button.attributes('disabled') === undefined)).toBe(true)
+})
+
+test('a disabled control says nothing and keeps what is pressed', async () => {
+  const choice = mount(OfoSegmented, { props: { label: 'Throttle nas', modelValue: '25', options: SHARES, disabled: true } })
+  expect(choice.classes()).toEqual(['ofo-seg'])
+  const buttons = choice.findAll('button')
+  expect(buttons.every((button) => button.attributes('disabled') !== undefined)).toBe(true)
+  expect(buttons.map((button) => button.attributes('aria-pressed'))).toEqual(['false', 'true', 'false', 'false'])
+  for (const button of buttons) {
+    await button.trigger('click')
+  }
+  expect(choice.emitted('update:modelValue')).toBeUndefined()
 })

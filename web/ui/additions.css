@@ -67,3 +67,35 @@
 
 /* A code block whose long lines wrap (a log's), where the stylesheet's own scrolls sideways. */
 .ofo-code--wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ofo.css marks a row out in no way, and a second mark is wanted beside the new lease's: a
+   device that is held to a share of the line carries the same oxide edge for as long as it is
+   held, so that the held ones are found at a glance in a table sorted by something else. */
+.ofo-table__row--held td:first-child { box-shadow: inset 3px 0 0 var(--oxide); }
+
+/* And a row may be there without being current: a held device that has not been seen for a
+   while stays listed, so that it can be let go, and is dimmed. Its text is muted and its
+   controls are not, since they are the reason it is listed. */
+.ofo-table__row--away td { color: var(--ink-muted); }
+
+/* ofo.css has no bar for a number in a table's cell (a device's rate and its share of the
+   line). A thin track under the number, the fill as wide as the share: the width is an
+   attribute of the picture, since the page's policy allows no style attribute. The fill is
+   ink, not a series colour: both directions use it, and it is a share, not a series. */
+.ofo-meter { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 3px; min-width: 72px; vertical-align: middle; }
+.ofo-meter__bar { display: block; width: 72px; height: 4px; border-radius: 2px; overflow: hidden; }
+.ofo-meter__track { fill: var(--surface-sunken); }
+.ofo-meter__fill { fill: var(--ink-muted); }
+
+/* ofo.css draws a chart's marks upright (something that happened at a moment) and has no
+   level across the plot: what the line itself can carry, to read the hour against. Muted and
+   long-dashed, so that it is not taken for a mark or for the grid. */
+.ofo-chart .rule line { stroke: var(--ink-muted); stroke-dasharray: 6 4; }
+.ofo-chart .rule text { fill: var(--ink-muted); font: 600 11px var(--font-sans); }
+
+/* ofo.css has one size of segmented control, for a chart's head. One in every row of a table
+   (four shares to hold a device to) needs a size that fits a row, and a look for the moment
+   it cannot be clicked: what the last click asked for is still under way. */
+.ofo-seg--sm { padding: 2px; }
+.ofo-seg--sm button { height: 24px; padding: 0 var(--space-2); font-size: 12px; }
+.ofo-seg button:disabled { cursor: default; opacity: 0.6; }

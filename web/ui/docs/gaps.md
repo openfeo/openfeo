@@ -69,3 +69,20 @@ across, the working answer lives in `additions.css` or in a component, as noted.
   `ofo-code--wrap` in `additions.css` wraps the line.
 - The design system's icon list has none for routes, ports or logs. The navigation uses
   Lucide's `route`, `ethernet-port` and `file-text`, as the mockup the maintainer approved did.
+- A second mark for a table's row, and a way to dim one. `ofo-table__row--held` in
+  `additions.css` is the oxide edge a new lease has, for a device held to a share of the line;
+  `ofo-table__row--away` mutes the text of a row that is listed without being current (a held
+  device not seen for a while) and leaves its controls as they are.
+- There is no bar for a number in a table's cell. `OfoMeter` is a number over a thin track
+  whose fill is the share (`ofo-meter` in `additions.css`); the share is the `width`
+  attribute of an SVG `rect`, since the page's policy allows no `style` attribute, and the fill
+  is ink and not a series colour.
+- The ThroughputChart guideline has marks (upright, at a moment) and no level across the
+  plot. `OfoChart` takes `rules`, each a value and a label, drawn dashed and muted
+  (`.ofo-chart .rule` in `additions.css`) when the value lies within the scale the data set;
+  the guideline should say whether a rule may ever stretch the scale (here it may not).
+- The Segmented guideline has one size and no disabled state, and describes a choice of view.
+  In a table's row it is four things to do to that row: `OfoSegmented` takes `small`
+  (`ofo-seg--sm`) and `disabled`, says every click (the pressed option's too) and presses
+  nothing when its value is empty. The guideline should say whether that use is a Segmented
+  at all, or wants a component of its own.
