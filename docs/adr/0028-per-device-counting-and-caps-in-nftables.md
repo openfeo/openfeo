@@ -68,8 +68,15 @@ library allow of this. Four things were not what a reading of the manual suggest
   old one stays listed until lifted.
 - A table of devices that is full does not count a new device and still forwards it (the
   `update` that cannot add an element does not match, and the chain's policy accepts).
-- A chain that names a device that is not there yet is accepted by this kernel, so a LAN whose
-  bridge is still to be made does not refuse the batch.
+- A chain that names a device that is not there yet is accepted by the router's kernel, and
+  the hook finds the device when it comes, so a LAN whose bridge is still to be made neither
+  refuses the batch nor goes uncounted once it is made. That came with the name-based netdev
+  hooks of Linux 6.16; an older kernel refuses the whole batch ("No such file or directory"),
+  and drops a hook for good when its device goes. The x86 kernel this repo builds is past it.
+  A target on an older kernel (M7's boards run OpenWrt's, SPEC §4.2) has to settle this in its
+  own ADR: there the tables may name only bridges that exist, and have to be made anew when a
+  bridge comes back. The sandbox scenarios run on whatever kernel the host has, so the one
+  about a bridge made later holds either outcome, and the others make their bridges first.
 - Reading both counter sets through libnftables took about a millisecond in the spike.
 - If a later libnftables reads a statement given with a set element in JSON, the named limits
   and their maps could become one set; nothing needs it.
