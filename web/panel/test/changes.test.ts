@@ -13,6 +13,7 @@ import {
   RecordSchema,
   RuleSchema,
   ScalarType,
+  ShapingSchema,
   WanSchema,
   type Config,
   type DescField,
@@ -509,4 +510,26 @@ test('nothing an apply would alter is left out', () => {
       }
     }
   }
+})
+
+test('a typed speed is named among the changes, in Mbit/s', () => {
+  const base = labConfig()
+  const draft = clone(ConfigSchema, base)
+  draft.wans[0]!.shaping = create(ShapingSchema, { downloadKbit: 900_000, uploadKbit: 18_500 })
+  expect(changes(base, draft)).toEqual([
+    { subject: 'wan0', what: 'line speed, download', before: 'none', after: '900 Mbit/s' },
+    { subject: 'wan0', what: 'line speed, upload', before: 'none', after: '18.5 Mbit/s' },
+  ])
+  // One changed and one taken out, from a config that has both.
+  const slower = clone(ConfigSchema, draft)
+  slower.wans[0]!.shaping = create(ShapingSchema, { downloadKbit: 450_000 })
+  expect(changes(draft, slower)).toEqual([
+    { subject: 'wan0', what: 'line speed, download', before: '900 Mbit/s', after: '450 Mbit/s' },
+    { subject: 'wan0', what: 'line speed, upload', before: '18.5 Mbit/s', after: 'none' },
+  ])
+  // A table with nothing in it against no table is two configs that differ, though neither
+  // names a speed: it is said by its path, as whatever no setting covers is, and not passed over.
+  const empty = clone(ConfigSchema, base)
+  empty.wans[0]!.shaping = create(ShapingSchema, {})
+  expect(changes(base, empty)).toEqual([{ subject: 'wans[0].shaping', what: '', before: '', after: 'empty' }])
 })

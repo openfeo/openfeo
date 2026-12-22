@@ -5,9 +5,10 @@
 // one is changed for another without losing what was typed, the ports it may sit on, how a
 // new one starts, and what is wrong with a field as typed.
 
-import { clone, create, Ipv6WanSchema, WanSchema, type Config, type Ipv6Wan, type PortState, type Wan } from '@openfeo/client'
+import { clone, create, Ipv6WanSchema, ShapingSchema, WanSchema, type Config, type Ipv6Wan, type PortState, type Wan } from '@openfeo/client'
 
 import { address4, address6, addressList, between, cidr4, cidr6 } from './check'
+import { mbitExact } from './format'
 
 export type WanType = 'dhcp' | 'pppoe' | 'static'
 
@@ -130,6 +131,71 @@ export function nameProblem(name: string, taken: string[], longest: number): str
   return taken.includes(name) ? `${name} is already in use.` : null
 }
 
+// ---- What the line carries (SPEC §7.8): typed in Mbit/s, kept in kbit/s ----
+
+/** The line's two speeds, and where each is under its WAN. */
+export type LineField = 'download' | 'upload'
+export const LINE_PATHS: Record<LineField, string> = { download: 'shaping.download_kbit', upload: 'shaping.upload_kbit' }
+
+/** The least and the most a line may be said to carry, in kbit/s: the router's own rule. */
+const LINE_KBIT_MIN = 64
+const LINE_KBIT_MAX = 100_000_000
+const SPEED = 'A number of Mbit/s from 0.064 to 100000, with at most three decimals.'
+
+/** A speed as its field shows it, in Mbit/s with the decimals it has: `900`, `18.5`; nothing where none is set. */
+export function mbitText(kbit: number | undefined): string {
+  return kbit === undefined ? '' : mbitExact(kbit * 1000)
+}
+
+/** Digits with a point among them or none, as a speed is typed: `900`, `18.5`, `18.`, `.5`. */
+const DECIMAL = /^(\d+\.?\d*|\.\d+)$/
+
+/**
+ * What was typed in a speed's field as the config keeps it, in kbit/s: nothing for an empty
+ * field and for what is no number of Mbit/s, and no more than the config's 32 bits hold.
+ */
+export function toKbit(text: string): number | undefined {
+  const typed = text.trim()
+  return DECIMAL.test(typed) ? Math.min(Math.round(Number(typed) * 1000), 0xffffffff) : undefined
+}
+
+/**
+ * The text a speed's field shows: what was typed there, a point in mid-air and all, while it
+ * still means the speed that is kept (a text that is no speed means none); otherwise the
+ * speed, written out.
+ */
+export function speedShown(typed: string | undefined, kbit: number | undefined): string {
+  return typed !== undefined && toKbit(typed) === kbit ? typed : mbitText(kbit)
+}
+
+/** What is wrong with a speed as typed: it is a number the router takes, and none of it is rounded away. */
+function speedProblem(text: string): string | null {
+  const typed = text.trim()
+  if (typed === '') {
+    return null
+  }
+  const kbit = toKbit(typed)
+  const decimals = typed.split('.')[1]?.length ?? 0
+  return kbit !== undefined && decimals <= 3 && kbit >= LINE_KBIT_MIN && kbit <= LINE_KBIT_MAX ? null : SPEED
+}
+
+/**
+ * Set one of the line's speeds, or take it out. The table is made when a speed is given and
+ * goes when both are gone; where the router's own config (`base`) has the table with nothing
+ * in it, that is its spelling of no speed, so that a speed typed and taken out is no change.
+ */
+export function setLineSpeed(wan: Wan, field: LineField, kbit: number | undefined, base?: Wan): void {
+  const shaping = wan.shaping ?? create(ShapingSchema, {})
+  if (field === 'download') {
+    shaping.downloadKbit = kbit
+  } else {
+    shaping.uploadKbit = kbit
+  }
+  const none = shaping.downloadKbit === undefined && shaping.uploadKbit === undefined
+  const emptyThere = base?.shaping !== undefined && base.shaping.downloadKbit === undefined && base.shaping.uploadKbit === undefined
+  wan.shaping = none && !emptyThere ? undefined : shaping
+}
+
 /** The paths under `wans[i]` the page has a field for. A violation at or beneath one is shown there. */
 export const WAN_FIELDS: string[] = [
   'port',
@@ -147,11 +213,21 @@ export const WAN_FIELDS: string[] = [
   'ipv6.prefix',
   'ipv6.pd_hint',
   'ipv6.gateway',
+  LINE_PATHS.download,
+  LINE_PATHS.upload,
 ]
 
-/** What is wrong with each of a WAN's fields as typed, by its path under the WAN. Only what a page can know. */
-export function wanProblems(wan: Wan): Record<string, string> {
-  const found: [string, string | null][] = [['vlan', wan.vlan === 0 ? null : between(String(wan.vlan), 1, 4094)]]
+/**
+ * What is wrong with each of a WAN's fields as typed, by its path under the WAN. Only what a
+ * page can know. `typed` is what the speeds' fields hold, since a text that is no speed is not
+ * in the config to be found there.
+ */
+export function wanProblems(wan: Wan, typed: Partial<Record<LineField, string>> = {}): Record<string, string> {
+  const found: [string, string | null][] = [
+    ['vlan', wan.vlan === 0 ? null : between(String(wan.vlan), 1, 4094)],
+    [LINE_PATHS.download, speedProblem(speedShown(typed.download, wan.shaping?.downloadKbit))],
+    [LINE_PATHS.upload, speedProblem(speedShown(typed.upload, wan.shaping?.uploadKbit))],
+  ]
   if (wan.kind.case === 'static') {
     found.push(
       ['static.address', cidr4(wan.kind.value.address)],
