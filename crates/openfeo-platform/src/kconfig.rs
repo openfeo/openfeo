@@ -204,4 +204,18 @@ CONFIG_PANIC_TIMEOUT=10
         assert!(REQUIRED_FRAGMENT.contains("# CONFIG_MODULES is not set"));
         assert!(parse_fragment(REQUIRED_FRAGMENT).len() > 100);
     }
+
+    /// Per-device counting needs the hook at a device's way out and the family that reaches
+    /// it (SPEC §7.5, ADR-0028); a kernel built without either is refused at boot.
+    #[test]
+    fn the_fragment_asks_for_the_hook_at_a_devices_way_out() {
+        let wanted = parse_fragment(REQUIRED_FRAGMENT);
+        for option in ["CONFIG_NETFILTER_EGRESS", "CONFIG_NF_TABLES_NETDEV"] {
+            assert!(
+                wanted.iter().any(|want| format!("{want:?}").contains(option)),
+                "{option} is not asked for"
+            );
+            assert!(REQUIRED_FRAGMENT.contains(&format!("{option}=y")));
+        }
+    }
 }
