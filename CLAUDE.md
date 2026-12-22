@@ -154,12 +154,13 @@ fetching the notices, follows Logs through a cut ISP and downloads the log. The 
 monitor to dropping the routes the kernel drops without announcing them (ADR-0027): a removed link's, and the IPv4
 routes of a link that lost its last IPv4 address; and an `m1` scenario lets the WAN's DHCP lease run out with the lab's
 Kea stopped (`Lab::stop_kea`) and come back, after which the default route is added again and the LAN host reaches the
-ISP. Part 4a (who is using the line: SPEC §7.5, §7.8, ADR-0028) adds seven scenarios to the sandboxed `nft` suite,
+ISP. Part 4a (who is using the line: SPEC §7.5, §7.8, ADR-0028) adds eight scenarios to the sandboxed `nft` suite,
 which hold the two traffic tables to the host's own kernel: that libnftables takes them, that devices are counted by
 bridge and address each way, that a cap is added, changed and lifted with nothing else moving, that replaced tables
-have every cap again, that what is over a cap is dropped, that a full table of devices still forwards, and that tables
-naming a bridge made later either count on it or are refused whole (a chain may name a device that is not there only
-from Linux 6.16). They need a chain on a device's way out, the netdev egress hook (`NETFILTER_EGRESS` and
+have every cap again, that what is over a cap is dropped, that a full table of devices still forwards, that a refused
+batch (a lift from tables dropped from under the applier) is followed by whole tables, and that tables naming a bridge
+made later either count on it or are refused whole (a chain may name a device that is not there only from Linux
+6.16). They need a chain on a device's way out, the netdev egress hook (`NETFILTER_EGRESS` and
 `NF_TABLES_NETDEV`, the two options the router's kernel now carries, which a host's may lack): `make check-env`
 reports it as `nft netdev egress hook`, and without it they skip with the reason. The lab's transfers are paced
 (`harness::traffic`, `harness/fixtures/traffic.py`: a server on the ISP side at 203.0.113.1 port 5201, and `pull` and
