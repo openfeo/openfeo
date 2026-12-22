@@ -8,9 +8,13 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use openfeo_reconcile::traffic::counted;
+use openfeo_reconcile::traffic::{counted, counted_in};
 
 fuzz_target!(|data: &[u8]| {
+    // The text as libnftables hands it over: read or refused, never a panic.
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = counted_in(text);
+    }
     let Ok(listing) = serde_json::from_slice::<serde_json::Value>(data) else {
         return;
     };

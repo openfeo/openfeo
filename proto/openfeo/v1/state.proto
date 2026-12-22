@@ -49,6 +49,28 @@ enum ThrottleIdle {
   THROTTLE_IDLE_NOT_APPLIED = 2;
 }
 
+// One read of every device's counters (SPEC §7.5, §10): the topic `traffic`, and what
+// `GetTraffic` answers.
+message Traffic {
+  // When they were read, on the clock of `Counters.monotonic_ms`.
+  uint64 monotonic_ms = 1;
+  // Every device seen in the last five minutes and every throttled one, in the order of their
+  // addresses.
+  repeated DeviceTraffic devices = 2;
+}
+
+message DeviceTraffic {
+  string mac = 1;
+  // The LAN it was last seen on, by name; empty when the router does not know.
+  string lan = 2;
+  // Bytes to and from the device through a WAN since the router started. They only grow while
+  // the device stays listed.
+  uint64 down_bytes = 3;
+  uint64 up_bytes = 4;
+  // When either last moved, on the same clock; absent when not since the router started.
+  optional uint64 seen_monotonic_ms = 5;
+}
+
 // The resolvers the forwarder sends to what it cannot answer itself.
 message DnsState {
   // In the order the forwarder asks them.

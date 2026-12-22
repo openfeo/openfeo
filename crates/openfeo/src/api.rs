@@ -48,7 +48,7 @@ type SysctlSource = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// A change in whether the counters can be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Turn {
+pub(crate) enum Turn {
     /// A read failed after one that worked, or as the first.
     Began,
     /// A read worked after one that failed.
@@ -59,12 +59,12 @@ enum Turn {
 /// the router is up, so a failure is said when it begins and when it ends: a line for each
 /// second of it would bury everything else in the log.
 #[derive(Debug, Default)]
-struct Failing(AtomicBool);
+pub(crate) struct Failing(AtomicBool);
 
 impl Failing {
     /// What there is to say of a read that `failed` or did not: nothing when the one before
     /// it went the same way.
-    fn turned(&self, failed: bool) -> Option<Turn> {
+    pub(crate) fn turned(&self, failed: bool) -> Option<Turn> {
         (self.0.swap(failed, Ordering::Relaxed) != failed).then_some(if failed {
             Turn::Began
         } else {

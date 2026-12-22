@@ -206,6 +206,15 @@ pub struct Counted {
     pub bytes: u64,
 }
 
+/// What the output of one of [`list_commands`] holds.
+///
+/// # Errors
+///
+/// When the output is not JSON at all: libnftables wrote something that is no listing.
+pub fn counted_in(output: &str) -> Result<Vec<Counted>, serde_json::Error> {
+    serde_json::from_str::<Value>(output).map(|listing| counted(&listing))
+}
+
 /// What a listing holds; what cannot be read is left out, and nothing panics.
 #[must_use]
 pub fn counted(listing: &Value) -> Vec<Counted> {
@@ -436,6 +445,22 @@ pub(crate) mod tests {
         second.priority = world.config.wans[0].priority + 10;
         config(&mut world).wans.push(second);
         world
+    }
+
+    #[test]
+    fn a_listing_is_read_from_the_text_libnftables_writes() {
+        let text = r#"{"nftables":[{"metainfo":{"json_schema_version":1}},{"set":{"family":"netdev","name":"dev_down","table":"openfeo_traffic","type":["ifname","ether_addr"],"elem":[{"elem":{"val":{"concat":["br-lan0","02:00:00:00:00:c1"]},"timeout":300,"expires":299,"counter":{"packets":3,"bytes":4284}}}]}}]}"#;
+        assert_eq!(
+            counted_in(text).unwrap(),
+            [Counted {
+                ifname: "br-lan0".to_owned(),
+                mac: DEVICE,
+                bytes: 4284
+            }]
+        );
+        assert_eq!(counted_in(r#"{"nftables":[]}"#).unwrap(), []);
+        assert!(counted_in("").is_err(), "nothing at all is no listing");
+        assert!(counted_in("Error: No such file or directory").is_err());
     }
 
     fn tables_of(world: &World) -> Vec<Value> {

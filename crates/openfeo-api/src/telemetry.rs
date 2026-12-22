@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use openfeo_config::state::{Counters, LinkHistory};
+use openfeo_config::state::{Counters, LinkHistory, Traffic};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
@@ -25,6 +25,13 @@ pub const INTERVAL: Duration = Duration::from_secs(1);
 pub trait CounterSource: Send + Sync {
     /// The counters now; `None` when they could not be read this time.
     fn read(&self) -> Pin<Box<dyn Future<Output = Option<Counters>> + Send + '_>>;
+}
+
+/// Where the per-device counters are read from (SPEC §7.5): the firewall's own counter sets
+/// in the router, a fake in tests.
+pub trait TrafficSource: Send + Sync {
+    /// One read of every device; `None` when the read failed.
+    fn read(&self) -> Pin<Box<dyn Future<Output = Option<Traffic>> + Send + '_>>;
 }
 
 /// How long the history reaches back.
