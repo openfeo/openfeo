@@ -154,13 +154,40 @@ fetching the notices, follows Logs through a cut ISP and downloads the log. The 
 monitor to dropping the routes the kernel drops without announcing them (ADR-0027): a removed link's, and the IPv4
 routes of a link that lost its last IPv4 address; and an `m1` scenario lets the WAN's DHCP lease run out with the lab's
 Kea stopped (`Lab::stop_kea`) and come back, after which the default route is added again and the LAN host reaches the
-ISP. Each of the eight web
-scenarios names its own test or spec file (`lab.test`, `config.test`, `views.test`, `panel.spec`, `config.spec`,
-`leases.spec`, `settings.spec`, `views.spec`),
+ISP. Part 4a (who is using the line: SPEC §7.5, §7.8, ADR-0028) adds seven scenarios to the sandboxed `nft` suite,
+which hold the two traffic tables to the host's own kernel: that libnftables takes them, that devices are counted by
+bridge and address each way, that a cap is added, changed and lifted with nothing else moving, that replaced tables
+have every cap again, that what is over a cap is dropped, that a full table of devices still forwards, and that tables
+naming a bridge made later either count on it or are refused whole (a chain may name a device that is not there only
+from Linux 6.16). They need a chain on a device's way out, the netdev egress hook (`NETFILTER_EGRESS` and
+`NF_TABLES_NETDEV`, the two options the router's kernel now carries, which a host's may lack): `make check-env`
+reports it as `nft netdev egress hook`, and without it they skip with the reason. The lab's transfers are paced
+(`harness::traffic`, `harness/fixtures/traffic.py`: a server on the ISP side at 203.0.113.1 port 5201, and `pull` and
+`push` from a LAN host, each counted a whole second at a time by the end that received). The lab's line is said to
+carry 40 Mbit/s down and 8 up, a transfer is offered at 30 or 6, and no scenario runs one flat out, since that starves
+the VM's processors and a slow runner would fail a test that needs speed. A held rate is judged over the seconds after
+the first three (the bucket's burst passes first), within 15% of its cap; "not held" is above twice the cap, 20 Mbit/s
+through the VM, which KVM gives many times over and TCG may not. Thirteen more `m4` scenarios are part 4a's.
+Eleven ask from the LAN (`Ws::{traffic, traffic_push, throttle, lift}`, `Api::grpc_{traffic, throttle, lift}`): the
+router's own kernel taking the tables; a device counted through the WAN and one at home not; a throttle holding both
+ways and a lift; a new firewall leaving a held device held; a throttle for seconds ending by itself; a permanent one
+outliving a restart; a line speed taken out and put back; the smallest cap still passing; one cap holding IPv4 and
+IPv6 together (`Lab::isp_route_block6`); a throttle over PPPoE (skipped as the `m3` suite is); and a tagged LAN and a
+second LAN (`8021q`). Most of them boot with a second host, so that one device is held while another is not: the
+lab's `lan1` namespace (`Lab::add_lan1`) placed on `lan0`'s subnet, its port `p3` put in `lan0` beside `p2` by an
+apply and its confirm. The other two
+are `@openfeo/client`'s traffic calls under Node (`web/client/itest/traffic.test.ts`) and the panel in Chromium
+(`web/panel/e2e/traffic.spec.ts`, booted with `openfeo.confirm_secs=40`), in which the LAN host is the device: it
+takes a lease under a name, is on the Traffic page with nothing to hold it to, gives the line its speed on the WAN
+page, pulls, holds itself to a quarter of the line from its row and is seen at the cap with the page still answering,
+finds itself on the dashboard, and lets itself go. Each of the ten web
+scenarios names its own test or spec file (`lab.test`, `config.test`, `views.test`, `traffic.test`, `panel.spec`,
+`config.spec`, `leases.spec`, `settings.spec`, `views.spec`, `traffic.spec`),
 since one process numbers its requests to the lab from 1. A lab verb may carry arguments: `lan-to <cidr> <gateway>`
-re-homes the LAN host as `rehome` does, for a test that follows a router it moved, and `join <hostname>` has a device
+re-homes the LAN host as `rehome` does, for a test that follows a router it moved, `join <hostname>` has a device
 take a lease on `lan0` under that name (the harness's own DHCP client, which puts no address on the interface, so the
-browser or Node in that namespace keeps its own). A browser run that changes config boots with
+browser or Node in that namespace keeps its own), and, in the two traffic runs, `pull <mbit> <secs>` begins a paced
+pull by the LAN host from the ISP side and answers at once, the transfer running on while the test watches. A browser run that changes config boots with
 `openfeo.confirm_secs=40`, because the panel always uses the router's own window: long enough to re-home the LAN host
 and log in again, short enough to wait out once. A screenshot is taken with the window made as tall as the page, so
 that what sticks to the window's edges is where a person would see it. `FILTER` picks scenarios by name across every suite, not a
