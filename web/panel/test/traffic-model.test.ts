@@ -11,14 +11,13 @@ import {
   type DeviceRate,
   type Lease,
   type Leases,
-  type State,
   type Throttle,
   type Traffic,
 } from '@openfeo/client'
 import { expect, test } from 'vitest'
 
 import { filtered, heldSays, hoursProblem, kept, lineOf, ordered, rows, secsOf, SEEN_MS, SHARES, tiles, timeLeft, type DeviceRow } from '../src/model/traffic'
-import { state, UPTIME_SECS } from './fixtures'
+import { lined, state, throttle, UPTIME_SECS } from './fixtures'
 
 // What the Traffic page works out from what the router sent: who is listed, in what order,
 // what each row says and what the four tiles say. The line here is the mockup's: 900 Mbit/s
@@ -34,23 +33,6 @@ const GAMES = '02:00:00:00:00:57'
 const NAS = '02:00:00:00:00:20'
 const TV = '02:00:00:00:00:61'
 const PHONE = '02:00:00:00:00:3a'
-
-/** The fixture's router with its WAN marked as the line, and what the config says it carries in Mbit/s. */
-function lined(down?: number, up?: number, throttles: Throttle[] = []): State {
-  const made = state()
-  const wan = made.wans[0]
-  if (wan !== undefined) {
-    wan.line = true
-    if (down !== undefined) {
-      wan.lineDownloadKbit = down * 1000
-    }
-    if (up !== undefined) {
-      wan.lineUploadKbit = up * 1000
-    }
-  }
-  made.throttles = throttles
-  return made
-}
 
 /** One read: each device with its LAN and how long ago it last moved (`null` for never). */
 function read(devices: [mac: string, lan: string, seenAgoMs?: number | null][]): Traffic {
@@ -75,19 +57,6 @@ function lease(mac: string, address: string, hostname: string, more: Partial<Pic
 
 function table(...leases: Lease[]): Leases {
   return create(LeasesSchema, { timeUnix: 1n, leases })
-}
-
-/** A throttle in force at a share of the mockup's line; `leftMs` absent for one with no end. */
-function throttle(mac: string, percent: number, leftMs?: number, idle = ThrottleIdle.UNSPECIFIED): Throttle {
-  const inForce = idle === ThrottleIdle.UNSPECIFIED
-  return create(ThrottleSchema, {
-    mac,
-    percent,
-    ...(leftMs === undefined ? {} : { endsUptimeMs: BigInt(UPTIME_MS + leftMs) }),
-    downBps: inForce ? BigInt(900 * MBIT * percent) / 100n : 0n,
-    upBps: inForce ? BigInt(110 * MBIT * percent) / 100n : 0n,
-    idle,
-  })
 }
 
 const macs = (list: DeviceRow[]) => list.map((row) => row.mac)

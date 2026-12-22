@@ -115,7 +115,10 @@ test('the router is listened to once, whichever page is shown', async () => {
   await flushPromises()
   expect(open()).toEqual([1, 1, 1, 1])
   // And none was closed and opened again on the way.
-  expect(router.listening).toHaveLength(4)
+  expect(router.listening.filter((entry) => entry.topic !== 'traffic')).toHaveLength(4)
+  // The devices' counters are another matter: they are followed by the pages that show them,
+  // while they are shown (the dashboard, left and come back to).
+  expect(router.listening.filter((entry) => entry.topic === 'traffic').map((entry) => entry.closed)).toEqual([true, false])
 })
 
 test('an address of no page goes to the dashboard', async () => {

@@ -5,27 +5,14 @@
 // click that holds one of them to a share of it. The line here is the mockup's, 900 Mbit/s
 // down and 110 up.
 
-import {
-  create,
-  ErrorCode,
-  LeasesSchema,
-  RouterError,
-  ThrottleIdle,
-  ThrottleSchema,
-  TrafficSchema,
-  type Leases,
-  type State,
-  type Throttle,
-  type Traffic,
-} from '@openfeo/client'
+import { create, ErrorCode, LeasesSchema, RouterError, ThrottleIdle, type Leases, type State } from '@openfeo/client'
 import { flushPromises, type DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import type { FakeRouter } from './fake-router'
-import { NOW, state, UPTIME_SECS } from './fixtures'
+import { lined, NOW, reads, throttle, UPTIME_SECS, type Device } from './fixtures'
 import { panelAt, signedIn, unmountAll } from './mounting'
 
-const MBIT = 1_000_000
 const MINUTE = 60_000
 const HOUR = 3_600_000
 /** The router's boot clock when the browser's says NOW. */
@@ -35,58 +22,6 @@ const GAMES = '02:00:00:00:00:57'
 const NAS = '02:00:00:00:00:20'
 const TV = '02:00:00:00:00:61'
 const PHONE = '02:00:00:00:00:3a'
-
-/** The fixture's router with its WAN marked as the line, and what the config says it carries in Mbit/s. */
-function lined(down: number | undefined, up: number | undefined, throttles: Throttle[] = []): State {
-  const made = state()
-  const wan = made.wans[0]
-  if (wan !== undefined) {
-    wan.line = true
-    if (down !== undefined) {
-      wan.lineDownloadKbit = down * 1000
-    }
-    if (up !== undefined) {
-      wan.lineUploadKbit = up * 1000
-    }
-  }
-  made.throttles = throttles
-  return made
-}
-
-/** A throttle at a share of the mockup's line; `leftMs` absent for one with no end. */
-function throttle(mac: string, percent: number, leftMs?: number, idle = ThrottleIdle.UNSPECIFIED): Throttle {
-  const inForce = idle === ThrottleIdle.UNSPECIFIED
-  return create(ThrottleSchema, {
-    mac,
-    percent,
-    ...(leftMs === undefined ? {} : { endsUptimeMs: BigInt(UPTIME_MS + leftMs) }),
-    downBps: inForce ? BigInt(900 * MBIT * percent) / 100n : 0n,
-    upBps: inForce ? BigInt(110 * MBIT * percent) / 100n : 0n,
-    idle,
-  })
-}
-
-/** A device, the rates it is moving at in Mbit/s, and how long ago it last moved (`null` for never). */
-type Device = [mac: string, lan: string, down: number, up: number, seenAgoMs?: number | null]
-
-/**
- * Two reads a second apart, the later at the moment of NOW, between which each device moved
- * what its rate says: what the router pushes, and the page makes the rates of.
- */
-function reads(devices: Device[], endMs = UPTIME_MS): [Traffic, Traffic] {
-  const at = (ms: number, part: number) =>
-    create(TrafficSchema, {
-      monotonicMs: BigInt(ms),
-      devices: devices.map(([mac, lan, down, up, seenAgoMs = 0]) => ({
-        mac,
-        lan,
-        downBytes: BigInt(Math.round((1_000_000_000 + (down * MBIT * part) / 8) * 1)),
-        upBytes: BigInt(Math.round(1_000_000 + (up * MBIT * part) / 8)),
-        ...(seenAgoMs === null ? {} : { seenMonotonicMs: BigInt(endMs - seenAgoMs) }),
-      })),
-    })
-  return [at(endMs - 1000, 0), at(endMs, 1)]
-}
 
 const HOME: Device[] = [
   [NAS, 'lan0', 1.2, 27.4],

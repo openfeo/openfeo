@@ -244,6 +244,11 @@ body {
   margin: var(--space-4) 0 0;
 }
 
+/* What is said of a busy device beside its name. */
+.dash__held {
+  margin-left: var(--space-2);
+}
+
 /* The link from a card's head to the page that has the rest. */
 .dash__more {
   font-size: 13px;
