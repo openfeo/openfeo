@@ -27,16 +27,18 @@ use nix::sched::{CloneFlags, setns};
 use openfeo_api::pb::diagnostics_service_client::DiagnosticsServiceClient;
 use openfeo_api::pb::state_service_client::StateServiceClient;
 use openfeo_api::pb::system_service_client::SystemServiceClient;
+use openfeo_api::pb::traffic_service_client::TrafficServiceClient;
 use openfeo_config::Config;
 use openfeo_config::api::{
     ApplyConfigRequest, Auth, ClientMsg, ConfirmConfigRequest, DumpRoutesRequest, Error, ErrorCode,
     GetConfigRequest, GetConfigResponse, GetHistoryRequest, GetLeasesRequest, GetStateRequest,
-    LogLine, LogsRequest, LogsResponse, RebootRequest, Request, RevertConfigRequest, Route,
-    ServerMsg, Subscribe, ValidateConfigRequest, ValidateConfigResponse, client_msg, request,
-    response, server_msg, telemetry,
+    GetTrafficRequest, LiftThrottleRequest, LogLine, LogsRequest, LogsResponse, RebootRequest,
+    Request, RevertConfigRequest, Route, ServerMsg, Subscribe, ThrottleDeviceRequest,
+    ValidateConfigRequest, ValidateConfigResponse, client_msg, request, response, server_msg,
+    telemetry,
 };
 use openfeo_config::events::Event;
-use openfeo_config::state::{Counters, Leases, LinkHistory, State};
+use openfeo_config::state::{Counters, Leases, LinkHistory, State, Throttle, Traffic};
 use prost::Message as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -480,6 +482,87 @@ impl Api {
         })
     }
 
+    /// `TrafficService.GetTraffic` over gRPC, with a token or without: the newest read of every
+    /// device's totals (none before the first), or `Ok(Err(status))`, the router's refusal.
+    ///
+    /// # Errors
+    ///
+    /// When the channel cannot be opened or nothing answers.
+    pub fn grpc_traffic(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Result<Option<Traffic>, tonic::Status>> {
+        self.inside(|| async move {
+            let channel = self.channel().await?;
+            let request = with_bearer(GetTrafficRequest {}, token)?;
+            let answer = tokio::time::timeout(
+                STEP,
+                TrafficServiceClient::new(channel).get_traffic(request),
+            )
+            .await
+            .map_err(|_| anyhow!("GetTraffic: nothing within {} s", STEP.as_secs()))?;
+            Ok(answer.map(|reply| reply.into_inner().traffic))
+        })
+    }
+
+    /// `TrafficService.ThrottleDevice` over gRPC, with a token or without: the throttle as
+    /// the router holds it, or `Ok(Err(status))`, its refusal.
+    ///
+    /// # Errors
+    ///
+    /// When the channel cannot be opened, nothing answers, or the answer holds no throttle.
+    pub fn grpc_throttle(
+        &self,
+        token: Option<&str>,
+        mac: &str,
+        percent: u32,
+        secs: u32,
+    ) -> Result<Result<Throttle, tonic::Status>> {
+        self.inside(|| async move {
+            let channel = self.channel().await?;
+            let ask = ThrottleDeviceRequest {
+                mac: mac.to_owned(),
+                percent,
+                secs,
+            };
+            let answer = tokio::time::timeout(
+                STEP,
+                TrafficServiceClient::new(channel).throttle_device(with_bearer(ask, token)?),
+            )
+            .await
+            .map_err(|_| anyhow!("ThrottleDevice: nothing within {} s", STEP.as_secs()))?;
+            match answer {
+                Ok(reply) => Ok(Ok(reply
+                    .into_inner()
+                    .throttle
+                    .context("no throttle in the reply")?)),
+                Err(status) => Ok(Err(status)),
+            }
+        })
+    }
+
+    /// `TrafficService.LiftThrottle` over gRPC, with a token or without: `Ok(Err(status))`
+    /// is the router's refusal.
+    ///
+    /// # Errors
+    ///
+    /// When the channel cannot be opened or nothing answers.
+    pub fn grpc_lift(&self, token: Option<&str>, mac: &str) -> Result<Result<(), tonic::Status>> {
+        self.inside(|| async move {
+            let channel = self.channel().await?;
+            let ask = LiftThrottleRequest {
+                mac: mac.to_owned(),
+            };
+            let answer = tokio::time::timeout(
+                STEP,
+                TrafficServiceClient::new(channel).lift_throttle(with_bearer(ask, token)?),
+            )
+            .await
+            .map_err(|_| anyhow!("LiftThrottle: nothing within {} s", STEP.as_secs()))?;
+            Ok(answer.map(|_| ()))
+        })
+    }
+
     /// Open `/ws`, with this `Origin` if any. `Ok(Err(status))` is a refused upgrade.
     ///
     /// # Errors
@@ -511,6 +594,7 @@ impl Api {
                 send: send_tx,
                 next_id: 1,
                 log_lines: VecDeque::new(),
+                follows_traffic: false,
             })),
             Ok(Ok(Err(status))) => Ok(Err(status)),
             Ok(Err(err)) => Err(err),
@@ -624,6 +708,8 @@ pub struct Ws {
     next_id: u32,
     /// Lines of the log pushed in a batch and not yet asked for by [`Ws::log_line`].
     log_lines: VecDeque<LogLine>,
+    /// Whether [`Ws::traffic_push`] has subscribed this socket to `traffic`.
+    follows_traffic: bool,
 }
 
 impl Ws {
@@ -1037,6 +1123,79 @@ impl Ws {
             },
             _ => None,
         })
+    }
+
+    /// The newest read of every device's totals (`GetTraffic`): none before the first.
+    ///
+    /// # Errors
+    ///
+    /// When no reply comes, or it is a refusal.
+    pub fn traffic(&mut self) -> Result<Option<Traffic>> {
+        match self.answered(request::Body::GetTraffic(GetTrafficRequest {}))? {
+            Ok(response::Body::GetTraffic(answer)) => Ok(answer.traffic),
+            other => bail!("not the traffic: {other:?}"),
+        }
+    }
+
+    /// The next push on `traffic` (the socket is subscribed by the first call).
+    ///
+    /// # Errors
+    ///
+    /// When the subscription is not acknowledged or no push arrives in time.
+    pub fn traffic_push(&mut self, timeout: Duration) -> Result<Traffic> {
+        if !self.follows_traffic {
+            self.subscribe("traffic", 0)?;
+            self.follows_traffic = true;
+        }
+        self.until(timeout, "traffic", |message| match message.body {
+            Some(server_msg::Body::Telemetry(push)) => match push.body {
+                Some(telemetry::Body::Traffic(traffic)) => Some(traffic),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// Hold a device to `percent` of the line for `secs`, or until lifted when `secs` is 0
+    /// (`ThrottleDevice`): the throttle as the router holds it, or its refusal.
+    ///
+    /// # Errors
+    ///
+    /// When no reply comes, or it is neither.
+    pub fn throttle(
+        &mut self,
+        mac: &str,
+        percent: u32,
+        secs: u32,
+    ) -> Result<Result<Throttle, Error>> {
+        let ask = ThrottleDeviceRequest {
+            mac: mac.to_owned(),
+            percent,
+            secs,
+        };
+        match self.answered(request::Body::ThrottleDevice(ask))? {
+            Ok(response::Body::ThrottleDevice(answer)) => {
+                Ok(Ok(answer.throttle.context("no throttle in the answer")?))
+            }
+            Ok(other) => bail!("not the answer to a throttle: {other:?}"),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    /// Let a device go (`LiftThrottle`): the router's answer.
+    ///
+    /// # Errors
+    ///
+    /// When no reply comes, or it is neither.
+    pub fn lift(&mut self, mac: &str) -> Result<Result<(), Error>> {
+        let ask = LiftThrottleRequest {
+            mac: mac.to_owned(),
+        };
+        match self.answered(request::Body::LiftThrottle(ask))? {
+            Ok(response::Body::LiftThrottle(_)) => Ok(Ok(())),
+            Ok(other) => bail!("not the answer to a lift: {other:?}"),
+            Err(error) => Ok(Err(error)),
+        }
     }
 
     /// Read until the socket closes; its close code.
