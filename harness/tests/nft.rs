@@ -97,6 +97,10 @@ const SCENARIOS: &[Scenario] = &[
         name: "a_full_table_of_devices_still_forwards",
         run: a_full_table_of_devices_still_forwards,
     },
+    Scenario {
+        name: "a_refused_batch_is_followed_by_whole_tables",
+        run: a_refused_batch_is_followed_by_whole_tables,
+    },
 ];
 const VM_VLANS: &str = include_str!("../fixtures/vm-vlans.toml");
 const VM_PPPOE: &str = include_str!("../fixtures/vm-pppoe.toml");
@@ -784,6 +788,61 @@ fn a_cap_is_added_changed_and_lifted_and_nothing_else_moves(lab: &mut Lab) -> an
             "dev-b's cap moved: {ruleset}"
         );
         not_fallen(&counted_before, nft)?;
+        Ok(())
+    })
+}
+
+/// A batch the kernel refuses (here a lift from tables that something else took away) is not
+/// tried again as it was for ever: the applier no longer trusts what it thought the kernel
+/// held, and its next pass makes the tables anew with what is wanted then. Until it does, a
+/// device may be held that nobody holds, or free that somebody holds.
+fn a_refused_batch_is_followed_by_whole_tables(lab: &mut Lab) -> anyhow::Result<()> {
+    on_the_forwarding_lab(lab, |net, nft| {
+        let mut applier = TrafficApplier::new(Nft::new()?);
+        let cap = Cap {
+            down: 1_000_000,
+            up: 500_000,
+        };
+        ensure!(
+            applier.apply(&desired(&[(DEV_A, cap)]))?.ops == 1,
+            "new tables are one"
+        );
+        // The tables go from under the applier, which still thinks dev-a is held in them.
+        drop_traffic_tables(nft);
+        let refused = applier.apply(&desired(&[]));
+        ensure!(
+            refused.is_err(),
+            "a lift from tables that are gone was not refused: {refused:?}"
+        );
+        // The same lift again is the tables made anew, with nobody held.
+        let report = applier.apply(&desired(&[]))?;
+        ensure!(report.ops == 1, "the tables were not made anew: {report:?}");
+        let ruleset = nft.list_ruleset()?;
+        for family in ["inet", "netdev"] {
+            ensure!(
+                traffic_objects(&ruleset, family, "table").len() == 1,
+                "no {family} table after the pass that followed a refusal: {ruleset}"
+            );
+        }
+        ensure!(
+            listed_cap(&ruleset, DEV_A).is_none(),
+            "dev-a is held: {ruleset}"
+        );
+        // And the applier knows what the kernel holds again: a cap is one device touched,
+        // and it holds.
+        ensure!(
+            applier.apply(&desired(&[(DEV_B, cap)]))?.ops == 1,
+            "one device touched"
+        );
+        let ruleset = nft.list_ruleset()?;
+        ensure!(
+            listed_cap(&ruleset, DEV_B) == Some(cap),
+            "dev-b's cap: {ruleset}"
+        );
+        ensure!(
+            answered(&net.dev_a, ISP, 3, 56, 200)? == 3,
+            "dev-a lost a ping once the tables were back"
+        );
         Ok(())
     })
 }

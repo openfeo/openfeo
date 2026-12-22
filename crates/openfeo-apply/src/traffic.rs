@@ -10,8 +10,11 @@
 //! changed: every other cap, and every counter, is left as it is. A new firewall is no business
 //! of this applier's: its table is another one.
 //!
-//! A batch is all or nothing to the kernel, so a refused one leaves this applier's record of
-//! what the kernel holds as it was, and the next pass works the same difference out again.
+//! A batch is all or nothing to the kernel, so a refused one changed nothing there. But it
+//! was refused because the kernel does not hold what this applier thought it did (a lift from
+//! tables that something else took away would be refused for ever), so the applier forgets
+//! what it thought, and the next pass makes the tables anew with every cap that is wanted
+//! then.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,10 +29,41 @@ use crate::{ApplyError, Report};
 #[derive(Debug)]
 pub struct TrafficApplier {
     nft: Nft,
-    /// The tables this process last applied; `None` until the first pass that succeeds.
+    known: Known,
+}
+
+/// What this process believes the kernel holds, by its own doing.
+#[derive(Debug, Default)]
+struct Known {
+    /// The tables last applied; `None` until a pass succeeds, and again after one is refused.
     tables: Option<Vec<Value>>,
-    /// The caps the kernel holds, by this applier's own doing.
+    /// The caps in them.
     held: BTreeMap<MacAddr, Cap>,
+}
+
+impl Known {
+    /// The batch that takes the kernel from this to `desired`, or `None`.
+    fn batch(&self, desired: &DesiredTraffic) -> Option<Vec<Value>> {
+        batch(self.tables.as_deref(), &self.held, desired)
+    }
+
+    /// Whether that batch makes the tables anew.
+    fn anew(&self, desired: &DesiredTraffic) -> bool {
+        self.tables.as_deref() != Some(desired.tables.as_slice())
+    }
+
+    /// What a batch towards `desired` left known: `desired` itself when it was applied, and
+    /// nothing when it was refused.
+    fn settle(&mut self, desired: &DesiredTraffic, applied: bool) {
+        if applied {
+            if self.anew(desired) {
+                self.tables = Some(desired.tables.clone());
+            }
+            self.held.clone_from(&desired.caps);
+        } else {
+            *self = Known::default();
+        }
+    }
 }
 
 impl TrafficApplier {
@@ -38,8 +72,7 @@ impl TrafficApplier {
     pub fn new(nft: Nft) -> Self {
         TrafficApplier {
             nft,
-            tables: None,
-            held: BTreeMap::new(),
+            known: Known::default(),
         }
     }
 
@@ -50,27 +83,27 @@ impl TrafficApplier {
     /// # Errors
     ///
     /// [`ApplyError::Nft`] with libnftables' error text when the batch is refused. Nothing of a
-    /// refused batch is applied, so the kernel holds what it held and the next pass retries.
+    /// refused batch is applied; the next pass makes the tables anew, with every cap.
     pub fn apply(&mut self, desired: &DesiredTraffic) -> Result<Report, ApplyError> {
-        let Some(batch) = batch(self.tables.as_deref(), &self.held, desired) else {
+        let Some(batch) = self.known.batch(desired) else {
             return Ok(Report { ops: 0 });
         };
-        let anew = self.tables.as_deref() != Some(desired.tables.as_slice());
+        let anew = self.known.anew(desired);
         let ops = if anew {
             1
         } else {
-            touched(&self.held, &desired.caps)
+            touched(&self.known.held, &desired.caps)
         };
-        match self.nft.apply(&batch) {
+        let outcome = self.nft.apply(&batch);
+        self.known.settle(desired, outcome.is_ok());
+        match outcome {
             Ok(()) => {
                 let held = desired.caps.len();
                 if anew {
                     tracing::info!("traffic: tables applied, {held} held");
-                    self.tables = Some(desired.tables.clone());
                 } else {
                     tracing::info!("traffic: {held} held");
                 }
-                self.held.clone_from(&desired.caps);
                 Ok(Report { ops })
             }
             Err(err) => {
@@ -182,6 +215,30 @@ mod tests {
             batch(Some(&before), &want.caps, &none),
             Some(none.tables.clone())
         );
+    }
+
+    /// A refused batch says the kernel does not hold what this applier thought (a lift from
+    /// tables something else took away is refused for ever): what it thought is forgotten, and
+    /// the next batch is the tables made anew with every cap that is wanted then.
+    #[test]
+    fn what_was_known_is_forgotten_when_a_batch_is_refused() {
+        let first = desired(&[(A, cap(1000))]);
+        let mut known = Known::default();
+        known.settle(&first, true);
+        let want = desired(&[(B, cap(2000))]);
+        assert_eq!(
+            known.batch(&want),
+            Some([remove_cap(A), add_cap(B, cap(2000))].concat())
+        );
+        known.settle(&want, false);
+        assert_eq!(
+            known.batch(&want),
+            Some([want.tables.clone(), add_cap(B, cap(2000))].concat())
+        );
+        // Applied, it is known again: nothing to do, and a lift touches its device alone.
+        known.settle(&want, true);
+        assert_eq!(known.batch(&want), None);
+        assert_eq!(known.batch(&desired(&[])), Some(remove_cap(B)));
     }
 
     #[test]
