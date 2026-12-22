@@ -44,7 +44,7 @@ message Auth {
 }
 
 message Subscribe {
-  // `state`, `leases`, `counters`, `events` or `logs`.
+  // `state`, `leases`, `counters`, `traffic`, `events` or `logs`.
   string topic = 1;
   // For `events`: send this many recent events first.
   uint32 backlog = 2;
@@ -69,6 +69,9 @@ message Request {
     RebootRequest reboot = 11;
     LogsRequest logs = 12;
     DumpRoutesRequest dump_routes = 13;
+    GetTrafficRequest get_traffic = 14;
+    ThrottleDeviceRequest throttle_device = 15;
+    LiftThrottleRequest lift_throttle = 16;
   }
 }
 
@@ -88,6 +91,9 @@ message Response {
     RebootResponse reboot = 11;
     LogsResponse logs = 12;
     DumpRoutesResponse dump_routes = 13;
+    GetTrafficResponse get_traffic = 14;
+    ThrottleDeviceResponse throttle_device = 15;
+    LiftThrottleResponse lift_throttle = 16;
   }
 }
 
@@ -98,6 +104,7 @@ message Telemetry {
     State state = 2;
     Counters counters = 3;
     Leases leases = 4;
+    Traffic traffic = 5;
   }
 }
 
@@ -207,6 +214,7 @@ message SubscribeResponse {
     Event event = 3;
     Leases leases = 4;
     LogBatch logs = 5;
+    Traffic traffic = 6;
   }
 }
 
@@ -401,6 +409,46 @@ message DumpRoutesResponse {
 service DiagnosticsService {
   // Every route the kernel holds, both families and every table, as the router follows them.
   rpc DumpRoutes(DumpRoutesRequest) returns (DumpRoutesResponse);
+}
+
+// ---- Traffic (SPEC §7.5, §8.3) ----
+
+message GetTrafficRequest {}
+
+message GetTrafficResponse {
+  // The newest read; absent before the first.
+  Traffic traffic = 1;
+}
+
+// A hardware address is six pairs of hex digits joined by colons, in either case; the router
+// answers in lower case, as the leases write it.
+message ThrottleDeviceRequest {
+  string mac = 1;
+  // The share of the line's speed, 1 to 99.
+  uint32 percent = 2;
+  // How long it lasts; 0 for until it is lifted. At most 2,592,000 (720 hours).
+  uint32 secs = 3;
+}
+
+message ThrottleDeviceResponse {
+  // The throttle as `State` carries it.
+  Throttle throttle = 1;
+}
+
+message LiftThrottleRequest {
+  string mac = 1;
+}
+
+message LiftThrottleResponse {}
+
+service TrafficService {
+  // Every device's totals at the newest read; the topic `traffic` pushes each one.
+  rpc GetTraffic(GetTrafficRequest) returns (GetTrafficResponse);
+  // Hold a device to a share of the line, at once and with no confirm window: a throttle is
+  // state, not config. A device the router has never seen may be held.
+  rpc ThrottleDevice(ThrottleDeviceRequest) returns (ThrottleDeviceResponse);
+  // Let a device go. One that is not held is let go all the same.
+  rpc LiftThrottle(LiftThrottleRequest) returns (LiftThrottleResponse);
 }
 
 // ---- Plain HTTP, before login ----

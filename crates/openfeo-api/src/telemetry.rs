@@ -99,7 +99,9 @@ impl History {
 /// it as a task.
 pub struct Telemetry {
     source: Arc<dyn CounterSource>,
+    devices: Arc<dyn TrafficSource>,
     latest: watch::Sender<Option<Counters>>,
+    traffic: watch::Sender<Option<Traffic>>,
     history: Mutex<History>,
 }
 
@@ -117,15 +119,39 @@ pub struct CountersSub {
     latest: watch::Receiver<Option<Counters>>,
 }
 
+/// One subscription to the reads of the devices; dropping it unsubscribes.
+#[derive(Debug)]
+pub struct TrafficSub {
+    latest: watch::Receiver<Option<Traffic>>,
+}
+
 impl Telemetry {
-    /// Counters from `source`, not yet read: [`run`](Self::run) reads them.
+    /// Counters from `source` and each device's from `devices`, not yet read:
+    /// [`run`](Self::run) reads them.
     #[must_use]
-    pub fn new(source: Arc<dyn CounterSource>) -> Arc<Self> {
+    pub fn new(source: Arc<dyn CounterSource>, devices: Arc<dyn TrafficSource>) -> Arc<Self> {
         Arc::new(Telemetry {
             source,
+            devices,
             latest: watch::Sender::new(None),
+            traffic: watch::Sender::new(None),
             history: Mutex::new(History::default()),
         })
+    }
+
+    /// Start hearing the reads of the devices: each from the next one on, which is within a
+    /// second.
+    #[must_use]
+    pub fn subscribe_traffic(self: &Arc<Self>) -> TrafficSub {
+        TrafficSub {
+            latest: self.traffic.subscribe(),
+        }
+    }
+
+    /// The newest read of the devices; `None` before the first.
+    #[must_use]
+    pub fn traffic(&self) -> Option<Traffic> {
+        self.traffic.borrow().clone()
     }
 
     /// Start hearing the counters: each sample from the next one on, which is within a second.
@@ -152,19 +178,40 @@ impl Telemetry {
         found
     }
 
-    /// Read the counters once a second, keep them, and send each sample to whoever is
-    /// subscribed. Runs for ever. A read that fails is a second with no sample.
+    /// Read the counters and the devices once a second, keep them, and send each sample to
+    /// whoever is subscribed. Runs for ever. A read that fails is a second with no sample of
+    /// its kind; the other kind's is sent all the same, and neither waits for the other.
     pub async fn run(self: Arc<Self>) {
         let mut ticks = tokio::time::interval(INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            if let Some(counters) = self.source.read().await {
-                self.history
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .record(&counters);
-                self.latest.send_replace(Some(counters));
+            let links = async {
+                if let Some(counters) = self.source.read().await {
+                    self.history
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .record(&counters);
+                    self.latest.send_replace(Some(counters));
+                }
+            };
+            let devices = async {
+                if let Some(traffic) = self.devices.read().await {
+                    self.traffic.send_replace(Some(traffic));
+                }
+            };
+            tokio::join!(links, devices);
+        }
+    }
+}
+
+impl TrafficSub {
+    /// The next read; `None` when the telemetry task is gone.
+    pub async fn changed(&mut self) -> Option<Traffic> {
+        loop {
+            self.latest.changed().await.ok()?;
+            if let Some(traffic) = self.latest.borrow_and_update().clone() {
+                return Some(traffic);
             }
         }
     }
@@ -234,7 +281,7 @@ mod tests {
     }
 
     fn running(source: &Arc<Planned>) -> Arc<Telemetry> {
-        let telemetry = Telemetry::new(source.clone());
+        let telemetry = Telemetry::new(source.clone(), Arc::new(crate::testing::Reads::default()));
         tokio::spawn(telemetry.clone().run());
         telemetry
     }

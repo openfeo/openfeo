@@ -4,8 +4,10 @@
 //! Test support: the API bound to loopback over a fixture World, and a small HTTPS client that
 //! trusts any certificate and calls the router by its name.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -13,10 +15,13 @@ use http_body_util::{BodyExt, Full};
 use hyper::header::HeaderMap;
 use hyper_util::rt::TokioIo;
 use openfeo_config::admin::ConfigState;
+use openfeo_config::state::Traffic;
 use openfeo_reconcile::fixtures;
 use openfeo_runtime::Publisher;
+use openfeo_runtime::clock::boot_ms;
 use openfeo_runtime::log::{DEFAULT_RING_BYTES, Ring};
 use openfeo_world::health::HealthView;
+use openfeo_world::{HoldFact, MacAddr};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
@@ -29,7 +34,8 @@ use tokio_rustls::client::TlsStream;
 use crate::listener::Server;
 use crate::server::tests::NoCounters;
 use crate::server::{Limits, Shared};
-use crate::{Admit, ApiDeps, Listen};
+use crate::telemetry::TrafficSource;
+use crate::{Admit, ApiDeps, Listen, ThrottleRefusal, Throttled, Throttler};
 
 pub(crate) const HOST: &str = "openfeo.home.arpa";
 
@@ -145,9 +151,116 @@ impl crate::RouteSource for Routes {
     }
 }
 
+/// The reads of the per-device counters a test says the router makes: none, until it sets one.
+#[derive(Debug, Default)]
+pub(crate) struct Reads(std::sync::Mutex<Option<Traffic>>);
+
+impl Reads {
+    /// From now on every read is this one; `None` is a read that fails.
+    pub(crate) fn set(&self, read: Option<Traffic>) {
+        *self.0.lock().unwrap() = read;
+    }
+}
+
+impl TrafficSource for Reads {
+    fn read(&self) -> Pin<Box<dyn Future<Output = Option<Traffic>> + Send + '_>> {
+        Box::pin(async { self.0.lock().unwrap().clone() })
+    }
+}
+
+/// A throttler for the tests that ask nothing of one: it is not there.
+#[derive(Debug)]
+pub(crate) struct Nobody;
+
+impl Throttler for Nobody {
+    fn throttle(&self, _mac: MacAddr, _percent: u8, _secs: u32) -> Throttled<'_> {
+        Box::pin(async { Err(ThrottleRefusal::Unavailable) })
+    }
+
+    fn lift(&self, _mac: MacAddr) -> Throttled<'_> {
+        Box::pin(async { Err(ThrottleRefusal::Unavailable) })
+    }
+}
+
+/// What a throttler was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ask {
+    Throttle(MacAddr, u8, u32),
+    Lift(MacAddr),
+}
+
+/// A throttler that records what it is asked and, as the router's does, has the hold in the
+/// World before it answers; a test can have it refuse.
+pub(crate) struct Asked {
+    publisher: Arc<Publisher>,
+    asks: std::sync::Mutex<Vec<Ask>>,
+    refusal: std::sync::Mutex<Option<ThrottleRefusal>>,
+}
+
+impl Asked {
+    fn new(publisher: Arc<Publisher>) -> Self {
+        Asked {
+            publisher,
+            asks: std::sync::Mutex::default(),
+            refusal: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Everything asked so far, in order.
+    pub(crate) fn asks(&self) -> Vec<Ask> {
+        self.asks.lock().unwrap().clone()
+    }
+
+    /// From now on every ask is refused so; `None` takes them again.
+    pub(crate) fn refuse(&self, refusal: Option<ThrottleRefusal>) {
+        *self.refusal.lock().unwrap() = refusal;
+    }
+
+    fn take(&self, ask: Ask) -> Result<(), ThrottleRefusal> {
+        self.asks.lock().unwrap().push(ask);
+        if let Some(refusal) = *self.refusal.lock().unwrap() {
+            return Err(refusal);
+        }
+        self.publisher.update(|world| {
+            let mut holds = (*world.holds).clone();
+            match ask {
+                Ask::Throttle(mac, percent, secs) => {
+                    let ends_boot_ms = (secs > 0).then(|| boot_ms() + u64::from(secs) * 1000);
+                    holds.insert(
+                        mac,
+                        HoldFact {
+                            percent,
+                            ends_boot_ms,
+                        },
+                    );
+                }
+                Ask::Lift(mac) => {
+                    holds.remove(&mac);
+                }
+            }
+            world.holds = Arc::new(holds);
+        });
+        Ok(())
+    }
+}
+
+impl Throttler for Asked {
+    fn throttle(&self, mac: MacAddr, percent: u8, secs: u32) -> Throttled<'_> {
+        Box::pin(async move { self.take(Ask::Throttle(mac, percent, secs)) })
+    }
+
+    fn lift(&self, mac: MacAddr) -> Throttled<'_> {
+        Box::pin(async move { self.take(Ask::Lift(mac)) })
+    }
+}
+
 pub(crate) struct TestApi {
     pub(crate) shared: Arc<Shared>,
     restarter: Arc<Counted>,
+    /// The per-device counters the API reads: a test sets the read here.
+    pub(crate) traffic: Arc<Reads>,
+    /// The throttler the API asks: a test reads what it was asked here, and can have it refuse.
+    pub(crate) throttler: Arc<Asked>,
     /// The log the API reads: a test writes its lines here.
     pub(crate) log: Arc<Ring>,
     /// The routes the API answers: a test sets them here.
@@ -204,6 +317,8 @@ pub(crate) async fn spawn_api_full(
     let restarter = Arc::new(Counted::default());
     let log = Arc::new(Ring::new(DEFAULT_RING_BYTES));
     let routes = Arc::new(Routes::default());
+    let traffic = Arc::new(Reads::default());
+    let throttler = Arc::new(Asked::new(publisher.clone()));
     let server = Server::bind(ApiDeps {
         world,
         publisher,
@@ -225,6 +340,8 @@ pub(crate) async fn spawn_api_full(
         restarter: restarter.clone(),
         log: log.clone(),
         routes: routes.clone(),
+        traffic: traffic.clone(),
+        throttler: throttler.clone(),
     })
     .await
     .unwrap();
@@ -239,6 +356,8 @@ pub(crate) async fn spawn_api_full(
     TestApi {
         shared,
         restarter,
+        traffic,
+        throttler,
         log,
         routes,
         https,
@@ -554,6 +673,19 @@ impl Ws {
             })) = self.msg().await.body
             {
                 return counters;
+            }
+        }
+    }
+
+    pub(crate) async fn next_traffic(&mut self) -> Traffic {
+        use openfeo_config::api::{Telemetry, server_msg, telemetry};
+        loop {
+            if let Some(server_msg::Body::Telemetry(Telemetry {
+                body: Some(telemetry::Body::Traffic(traffic)),
+                ..
+            })) = self.msg().await.body
+            {
+                return traffic;
             }
         }
     }

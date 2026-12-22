@@ -597,7 +597,10 @@ mod tests {
                 world,
                 publisher,
                 health,
-                telemetry: Telemetry::new(Arc::new(NoCounters)),
+                telemetry: Telemetry::new(
+                    Arc::new(NoCounters),
+                    Arc::new(crate::testing::Reads::default()),
+                ),
                 config_path,
                 config_state: state,
                 version: "0.4.0-test".to_owned(),
@@ -607,6 +610,7 @@ mod tests {
                 restarter: restarter.clone(),
                 log: Arc::new(openfeo_runtime::log::Ring::new(1 << 20)),
                 routes: Arc::new(crate::testing::Routes::default()),
+                throttler: Arc::new(crate::testing::Nobody),
             });
             Rig {
                 shared,
@@ -631,7 +635,10 @@ mod tests {
                 world: self.shared.world.clone(),
                 publisher: self.shared.publisher.clone(),
                 health,
-                telemetry: Telemetry::new(Arc::new(NoCounters)),
+                telemetry: Telemetry::new(
+                    Arc::new(NoCounters),
+                    Arc::new(crate::testing::Reads::default()),
+                ),
                 config_path: self.config_path(),
                 config_state: ConfigState::Loaded,
                 version: "0.4.0-test".to_owned(),
@@ -641,6 +648,7 @@ mod tests {
                 restarter: self.restarter.clone(),
                 log: Arc::new(openfeo_runtime::log::Ring::new(1 << 20)),
                 routes: Arc::new(crate::testing::Routes::default()),
+                throttler: Arc::new(crate::testing::Nobody),
             })
         }
 

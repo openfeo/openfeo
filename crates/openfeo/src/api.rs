@@ -11,16 +11,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use openfeo_api::telemetry::CounterSource;
-use openfeo_api::{ApiDeps, Limits, Listen};
+use openfeo_api::telemetry::{CounterSource, TrafficSource};
+use openfeo_api::{ApiDeps, Limits, Listen, ThrottleRefusal, Throttled, Throttler};
 use openfeo_config::admin::ConfigState;
-use openfeo_config::state::{Counters, LinkCounters};
+use openfeo_config::state::{Counters, LinkCounters, Traffic};
 use openfeo_netlink::{Cache, LinkStats, Netlink};
 use openfeo_platform::sysctl;
 use openfeo_runtime::clock::boot_ms;
 use openfeo_runtime::log::Ring;
 use openfeo_runtime::world::WorldRx;
 use openfeo_runtime::{Publisher, Supervisor};
+use openfeo_world::MacAddr;
 use openfeo_world::health::HealthView;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -154,6 +155,28 @@ impl CounterSource for RouterCounters {
     }
 }
 
+/// No read of the per-device counters, until the router's reader is given to the API.
+struct NoTraffic;
+
+impl TrafficSource for NoTraffic {
+    fn read(&self) -> Pin<Box<dyn Future<Output = Option<Traffic>> + Send + '_>> {
+        Box::pin(async { None })
+    }
+}
+
+/// Nobody to ask a throttle of, until the router's task is given to the API.
+struct NoThrottler;
+
+impl Throttler for NoThrottler {
+    fn throttle(&self, _mac: MacAddr, _percent: u8, _secs: u32) -> Throttled<'_> {
+        Box::pin(async { Err(ThrottleRefusal::Unavailable) })
+    }
+
+    fn lift(&self, _mac: MacAddr) -> Throttled<'_> {
+        Box::pin(async { Err(ThrottleRefusal::Unavailable) })
+    }
+}
+
 /// What the API is told once, at boot.
 #[derive(Debug, Clone)]
 pub struct Boot {
@@ -221,6 +244,8 @@ pub fn spawn(
                 restarter: Arc::new(restarts.clone()),
                 log,
                 routes,
+                traffic: Arc::new(NoTraffic),
+                throttler: Arc::new(NoThrottler),
             })
             .await
         }

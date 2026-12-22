@@ -167,7 +167,7 @@ impl Server {
             world: deps.world,
             publisher: deps.publisher,
             health: deps.health,
-            telemetry: crate::telemetry::Telemetry::new(deps.counters),
+            telemetry: crate::telemetry::Telemetry::new(deps.counters, deps.traffic),
             config_path: deps.config_path,
             config_state: deps.config_state,
             version: deps.version,
@@ -177,6 +177,7 @@ impl Server {
             restarter: deps.restarter,
             log: deps.log,
             routes: deps.routes,
+            throttler: deps.throttler,
         });
         let loaded = cert::load(&deps.tls_dir).unwrap_or_else(|err| {
             warn!("tls: {err}; issuing a new certificate");
