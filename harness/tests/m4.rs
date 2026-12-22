@@ -227,7 +227,39 @@ const SCENARIOS: &[Scenario] = &[
         name: "the_panel_changes_the_settings_and_restarts_the_router",
         run: the_panel_changes_the_settings_and_restarts_the_router,
     },
+    Scenario {
+        name: "the_routers_kernel_takes_the_traffic_tables",
+        run: the_routers_kernel_takes_the_traffic_tables,
+    },
 ];
+
+// --- who is using the line (M4 part 4a, SPEC §7.5) -------------------------------------------
+
+/// The two traffic tables as the router generates them, on the router's own kernel: the
+/// applier says it made them with nobody held, no pass of it failed, and the state names no
+/// `traffic` among what is unhealthy. The sandbox suite holds the same tables to whatever
+/// kernel the host has; this is the one the image is built with.
+fn the_routers_kernel_takes_the_traffic_tables(lab: &mut Lab) -> anyhow::Result<()> {
+    let (api, token, _wan) = boot_claimed(lab)?;
+    let console = lab.console()?;
+    console.wait_for(
+        &mut Cursor::default(),
+        &re(r"openfeo: traffic: tables applied, 0 held"),
+        BOOT_TIMEOUT,
+    )?;
+    ensure!(
+        console.count(&re(r"apply traffic failed")) == 0,
+        "a pass of the traffic applier failed"
+    );
+    let system = api.grpc_state(&token)?.system.context("no system")?;
+    ensure!(
+        !system.unhealthy.iter().any(|name| name == "traffic"),
+        "traffic is unhealthy: {:?}",
+        system.unhealthy
+    );
+    ensure!(system.healthy, "unhealthy: {:?}", system.unhealthy);
+    no_task_failed(lab)
+}
 
 fn main() -> ExitCode {
     if let Err(err) = sandbox::enter() {

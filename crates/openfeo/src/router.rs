@@ -18,6 +18,7 @@ use openfeo_apply::links::LinksApplier;
 use openfeo_apply::nft::NftApplier;
 use openfeo_apply::routing::RoutingApplier;
 use openfeo_apply::sysctl::SysctlApplier;
+use openfeo_apply::traffic::TrafficApplier;
 use openfeo_config::admin::ConfigState;
 use openfeo_config::load::{self, Source};
 use openfeo_config::{Config, PortMap, file};
@@ -33,7 +34,9 @@ use openfeo_runtime::world::WorldRx;
 use openfeo_runtime::{HealthTracker, Publisher, Supervisor};
 use openfeo_world::health::{HealthView, Status, Subsystem};
 use openfeo_world::portmap::{PresentPort, assign};
-use openfeo_world::{AddrFact, EventDraft, KernelRoute, LinkFact, MacAddr, World, rename};
+use openfeo_world::{
+    AddrFact, EventDraft, KernelRoute, LinkFact, MacAddr, TrafficApplied, World, rename,
+};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
@@ -54,12 +57,15 @@ const RENAME_SETTLE: Duration = Duration::from_secs(2);
 /// Backoff between failed apply passes: 1 s doubling to this.
 const MAX_APPLY_BACKOFF: Duration = Duration::from_secs(30);
 /// The appliers of one pass, in order: links (bridges), routing (addresses, routes), nft (the
-/// ruleset), sysctl (forwarding, which [`may_run`] gates on the ruleset).
-const APPLY_ORDER: [Subsystem; 4] = [
+/// ruleset), sysctl (forwarding, which [`may_run`] gates on the ruleset), traffic (the per-device
+/// counters and caps, SPEC §7.5). The traffic tables come last and gate nothing: a router whose
+/// traffic tables are refused forwards, says it is degraded and counts nothing.
+const APPLY_ORDER: [Subsystem; 5] = [
     Subsystem::Links,
     Subsystem::Routing,
     Subsystem::Nft,
     Subsystem::Sysctl,
+    Subsystem::Traffic,
 ];
 
 /// Whether `subsystem` runs in a pass where the nft applier has (`nft_ok_this_pass`) or has not
@@ -68,9 +74,21 @@ fn may_run(subsystem: Subsystem, nft_ok_this_pass: bool) -> bool {
     subsystem != Subsystem::Sysctl || nft_ok_this_pass
 }
 
+/// What to write to the World's `traffic_applied` after a pass in which the traffic applier
+/// succeeded or failed (`now`), given what the World says (`last`, which only this loop
+/// writes): the outcome when it differs, so that a page hears of a refusal as it happens and
+/// an unchanged outcome makes no new generation.
+fn outcome_to_publish(last: TrafficApplied, now: Result<(), ()>) -> Option<TrafficApplied> {
+    let outcome = match now {
+        Ok(()) => TrafficApplied::Applied,
+        Err(()) => TrafficApplied::Refused,
+    };
+    (outcome != last).then_some(outcome)
+}
+
 /// Whether a pass ends with `ready generation=N` on the console. `converging_ops` are the links
 /// and routing operations of the pass: the cache has yet to show them, so a later pass decides.
-/// `total_ops` includes the nft and sysctl ones, which are complete when they return (a
+/// `total_ops` includes the nft, sysctl and traffic ones, which are complete when they return (a
 /// restarted child applies its ruleset once and is converged right there). `announced` is
 /// whether the last converged pass already said so.
 fn announce_ready(converging_ops: usize, total_ops: usize, announced: bool) -> bool {
@@ -188,6 +206,7 @@ async fn main_async(mode: Mode, cmdline: &Cmdline, version: &str) -> anyhow::Res
                 nl.clone(),
                 health.clone(),
                 ipv6_secret,
+                publisher.clone(),
             )
         });
     }
@@ -701,24 +720,27 @@ async fn health_events_task(
     }
 }
 
-/// The appliers of one child; a restarted child builds fresh ones (and a fresh libnftables
-/// context), so its first pass applies the ruleset once and adopts everything else.
+/// The appliers of one child; a restarted child builds fresh ones (and fresh libnftables
+/// contexts, one for the firewall and one for the traffic tables), so its first pass applies
+/// the ruleset and the traffic tables once and adopts everything else.
 struct Appliers {
     links: LinksApplier,
     routing: RoutingApplier,
     nft: NftApplier,
     sysctl: SysctlApplier,
+    traffic: TrafficApplier,
 }
 
 impl Appliers {
     fn new(ipv6_secret: Option<[u8; 16]>) -> Result<Self, TaskError> {
+        let context =
+            || Nft::new().map_err(|err| TaskError::from(format!("libnftables context: {err}")));
         Ok(Appliers {
             links: ipv6_secret.map_or_else(LinksApplier::new, LinksApplier::with_ipv6_secret),
             routing: RoutingApplier::new(),
-            nft: NftApplier::new(
-                Nft::new().map_err(|err| TaskError::from(format!("libnftables context: {err}")))?,
-            ),
+            nft: NftApplier::new(context()?),
             sysctl: SysctlApplier::new(),
+            traffic: TrafficApplier::new(context()?),
         })
     }
 
@@ -747,7 +769,10 @@ impl Appliers {
                 world,
                 desired_nft.forwarding,
             ))?,
-            Subsystem::Netlink | Subsystem::Traffic | Subsystem::Config | Subsystem::Supervisor => {
+            Subsystem::Traffic => self
+                .traffic
+                .apply(&openfeo_reconcile::traffic::traffic(world, desired_nft))?,
+            Subsystem::Netlink | Subsystem::Config | Subsystem::Supervisor => {
                 openfeo_apply::Report::default()
             }
         };
@@ -756,13 +781,16 @@ impl Appliers {
 }
 
 /// The reconcile/apply loop (SPEC §6.2): on every World or cache change, one pass over
-/// [`APPLY_ORDER`]; sysctl only after the ruleset applied in the same pass.
+/// [`APPLY_ORDER`]; sysctl only after the ruleset applied in the same pass. Whether the kernel
+/// has the traffic tables and caps is written back to the World when it changes
+/// ([`outcome_to_publish`]), which is the one fact this loop publishes.
 async fn apply_task(
     mut world_rx: WorldRx,
     mut cache_rx: watch::Receiver<Arc<Cache>>,
     nl: Netlink,
     health: HealthTracker,
     ipv6_secret: Option<[u8; 16]>,
+    publisher: Arc<Publisher>,
 ) -> Result<(), TaskError> {
     let mut appliers = Appliers::new(ipv6_secret)?;
     let mut backoff = Duration::from_secs(1);
@@ -776,6 +804,7 @@ async fn apply_task(
         let mut converging_ops = 0;
         let mut failed = false;
         let mut nft_ok = false;
+        let mut traffic = None;
         for subsystem in APPLY_ORDER {
             if !may_run(subsystem, nft_ok) {
                 debug!("apply {subsystem} skipped: ruleset not applied this pass");
@@ -787,6 +816,9 @@ async fn apply_task(
                     .run(subsystem, &world, &cache, &nl, &desired_nft)
                     .await
             };
+            if subsystem == Subsystem::Traffic {
+                traffic = Some(result.as_ref().map(drop).map_err(drop));
+            }
             match result {
                 Ok(ops) => {
                     health.set(subsystem, Status::Ok);
@@ -810,6 +842,11 @@ async fn apply_task(
                     failed = true;
                 }
             }
+        }
+        if let Some(outcome) =
+            traffic.and_then(|now| outcome_to_publish(world.traffic_applied, now))
+        {
+            publisher.update(|world| world.traffic_applied = outcome);
         }
         if failed {
             tokio::time::sleep(backoff).await;
@@ -1040,16 +1077,41 @@ mod tests {
     }
 
     #[test]
-    fn apply_order_ends_with_sysctl() {
+    fn apply_order_ends_with_the_traffic_tables() {
         assert_eq!(
             APPLY_ORDER,
             [
                 Subsystem::Links,
                 Subsystem::Routing,
                 Subsystem::Nft,
-                Subsystem::Sysctl
+                Subsystem::Sysctl,
+                Subsystem::Traffic
             ]
         );
-        assert_eq!(APPLY_ORDER.last(), Some(&Subsystem::Sysctl));
+    }
+
+    /// A router whose traffic tables are refused still forwards (SPEC §7.5): the lever that
+    /// switches forwarding on waits for the firewall alone and is pulled before the traffic
+    /// tables are tried, and the traffic tables wait for nothing.
+    #[test]
+    fn forwarding_waits_for_the_firewall_and_not_for_the_traffic_tables() {
+        assert!(may_run(Subsystem::Sysctl, true));
+        assert!(!may_run(Subsystem::Sysctl, false));
+        assert!(may_run(Subsystem::Traffic, false));
+        assert!(may_run(Subsystem::Traffic, true));
+        let place = |subsystem| APPLY_ORDER.iter().position(|each| *each == subsystem);
+        assert!(place(Subsystem::Sysctl) < place(Subsystem::Traffic));
+        assert!(place(Subsystem::Nft) < place(Subsystem::Sysctl));
+    }
+
+    #[test]
+    fn the_outcome_is_published_when_it_changes_and_only_then() {
+        use TrafficApplied::{Applied, NotYet, Refused};
+        assert_eq!(outcome_to_publish(NotYet, Ok(())), Some(Applied));
+        assert_eq!(outcome_to_publish(NotYet, Err(())), Some(Refused));
+        assert_eq!(outcome_to_publish(Applied, Ok(())), None);
+        assert_eq!(outcome_to_publish(Applied, Err(())), Some(Refused));
+        assert_eq!(outcome_to_publish(Refused, Err(())), None);
+        assert_eq!(outcome_to_publish(Refused, Ok(())), Some(Applied));
     }
 }
