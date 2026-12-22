@@ -224,3 +224,10 @@ path = "fuzz_targets/traffic_listing.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "throttles_toml"
+path = "fuzz_targets/throttles_toml.rs"
+test = false
+doc = false
+bench = false

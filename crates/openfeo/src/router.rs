@@ -45,6 +45,7 @@ use crate::boot::{
 };
 use crate::chaos::{self, Chaos};
 use crate::heartbeat;
+use crate::holds::{self, HOLDS_PATH};
 
 /// The persistent configuration (SPEC §5.2).
 pub const CONFIG_PATH: &str = "/state/config.toml";
@@ -181,6 +182,9 @@ async fn main_async(mode: Mode, cmdline: &Cmdline, version: &str) -> anyhow::Res
     crate::ra::spawn(&supervisor, &publisher, &world_rx);
     crate::dhcp6_server::spawn(&supervisor, &publisher, &world_rx);
     crate::time::spawn(&supervisor, &publisher, &world_rx);
+    // Before the apply task, so that its first pass has the throttles kept from before the
+    // restart (SPEC §7.5). The API asks through the handle once it serves `TrafficService`.
+    let _holds = holds::spawn(&supervisor, &publisher, &world_rx, HOLDS_PATH.into());
     crate::api::spawn(
         &supervisor,
         &publisher,

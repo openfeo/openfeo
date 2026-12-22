@@ -348,3 +348,19 @@ message Dhcp4ServerLeases {
   string lan = 1;
   repeated Dhcp4ServerLease leases = 2;
 }
+
+// One throttle as `/state/throttles.toml` keeps it (SPEC §5.2, §7.5).
+message StoredThrottle {
+  string mac = 1;
+  // 1 to 99.
+  uint32 percent = 2;
+  // What it was given; 0 for until it is lifted.
+  uint32 secs = 3;
+  // When it ends, on the wall clock; absent for one that lasts until it is lifted.
+  optional uint64 ends_unix = 4;
+}
+
+// Every device held to a share of the line.
+message Throttles {
+  repeated StoredThrottle throttles = 1;
+}

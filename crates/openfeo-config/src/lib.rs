@@ -24,7 +24,7 @@ pub use generated::{
     Admin, Config, Dhcp4Lease, Dhcp4Route, Dhcp4ServerLease, Dhcp4ServerLeases, Dhcp6Binding,
     Dhcp6Deprecated, Dhcp6Lease, DhcpWan, Dns, Firewall, Ipv6Wan, Lan, LanDhcp, PortForward,
     PortMap, PortMapEntry, PppoeWan, PublicIpv4, Record, Rule, Shaping, StaticLease, StaticWan,
-    System, Wan, wan,
+    StoredThrottle, System, Throttles, Wan, wan,
 };
 
 /// Every generated type under one path, for code generated against this crate (`openfeo-api`'s

@@ -17,6 +17,7 @@ mod dhcp6_server;
 mod dns;
 mod family;
 mod heartbeat;
+mod holds;
 mod identity;
 mod ipv6;
 mod panel_host;
