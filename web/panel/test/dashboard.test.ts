@@ -4,8 +4,9 @@
 import { AddressOrigin, WanKind, WanPhase, type LinkRate } from '@openfeo/client'
 import { expect, test } from 'vitest'
 
-import { addresses, cards, defaultWan, headline, ports, tiles } from '../src/model/dashboard'
-import { dhcpState, state } from './fixtures'
+import { addresses, busiest, busyRows, cards, defaultWan, headline, lineRules, ports, tiles } from '../src/model/dashboard'
+import { rows, type DeviceRow } from '../src/model/traffic'
+import { dhcpState, lined, reads, state, throttle, UPTIME_SECS, type Device } from './fixtures'
 
 const rateOf = (name: string, rx: number, tx: number): LinkRate => ({ name, rxBitsPerSec: rx, txBitsPerSec: tx })
 const noLive = { history: { rx: [], tx: [] } }
@@ -294,4 +295,107 @@ test('an unknown enum value reads as Unknown', () => {
   expect(card?.status).toEqual({ word: 'Unknown' })
   expect(addresses(odd)[0]?.from).toBe('Unknown')
   expect(headline(odd)).toBe('wan0 unknown · 14 clients on 2 LANs')
+})
+
+// ---- How full the line is, and who is filling it ----
+
+test('the dashboard’s WAN is the one the router marks as the line', () => {
+  // No IPv4 default anywhere, and the second WAN carries the IPv6 one: the router marks that
+  // one as the line, and it is the one the dashboard is about.
+  const two = state()
+  const first = two.wans[0]
+  if (first === undefined) {
+    throw new Error('the fixture has a WAN')
+  }
+  first.default4 = false
+  two.wans = [first, { ...first, name: 'wan1', interface: 'p1', line: true }]
+  expect(defaultWan(two)?.name).toBe('wan1')
+  expect(headline(two)).toMatch(/^wan1 up/)
+  expect(cards(two, null).map((card) => [card.name, card.active]).slice(0, 2)).toEqual([['wan0', false], ['wan1', true]])
+  // A router that marks none (one from before the mark): as it was.
+  expect(defaultWan(state())?.name).toBe('wan0')
+})
+
+test('a tile says its share of the line before the peak, and nothing of it with no speed', () => {
+  const live = {
+    rate: rateOf('ppp-wan0', 474_100_000, 101_100_000),
+    history: { rx: [1, 2, 3], tx: [3, 2, 1] },
+    peak: { rx: 918_200_000, tx: 104_000_000 },
+  }
+  const feet = (of: ReturnType<typeof state>, what = live) => tiles(of, what).slice(0, 2).map((tile) => tile.foot)
+  expect(feet(lined(900, 110))).toEqual(['53% of the line · peak 918.2 Mbit/s in the last hour', '92% of the line · peak 104.0 Mbit/s in the last hour'])
+  // With no peak yet, the share alone.
+  expect(feet(lined(900, 110), { rate: live.rate, history: live.history } as typeof live)).toEqual(['53% of the line', '92% of the line'])
+  // With no speed for the line, or none that way, as it was.
+  expect(feet(lined())).toEqual(['peak 918.2 Mbit/s in the last hour', 'peak 104.0 Mbit/s in the last hour'])
+  expect(feet(lined(900))).toEqual(['53% of the line · peak 918.2 Mbit/s in the last hour', 'peak 104.0 Mbit/s in the last hour'])
+  expect(feet(state())).toEqual(['peak 918.2 Mbit/s in the last hour', 'peak 104.0 Mbit/s in the last hour'])
+  // While the rate of the moment is not known (the socket is away) there is no share to say.
+  expect(feet(lined(900, 110), { history: live.history, peak: live.peak } as typeof live)).toEqual(['peak 918.2 Mbit/s in the last hour', 'peak 104.0 Mbit/s in the last hour'])
+  // More than the line is said to carry is said as it is.
+  expect(feet(lined(400, 110))[0]).toBe('119% of the line · peak 918.2 Mbit/s in the last hour')
+})
+
+test('the chart is given the line’s two speeds as rules', () => {
+  expect(lineRules(lined(900, 110), 'Mbit/s')).toEqual([
+    { value: 900, label: 'line down' },
+    { value: 110, label: 'line up' },
+  ])
+  // In the chart's own unit, whatever it is.
+  expect(lineRules(lined(900, 110), 'Gbit/s')).toEqual([
+    { value: 0.9, label: 'line down' },
+    { value: 0.11, label: 'line up' },
+  ])
+  expect(lineRules(lined(18.5, 1.2), 'kbit/s').map((rule) => rule.value)).toEqual([18_500, 1_200])
+  // A line that carries the same both ways is one level, said once.
+  expect(lineRules(lined(1000, 1000), 'Mbit/s')).toEqual([{ value: 1000, label: 'line down and up' }])
+})
+
+test('with one speed, one rule', () => {
+  expect(lineRules(lined(900), 'Mbit/s')).toEqual([{ value: 900, label: 'line down' }])
+  expect(lineRules(lined(undefined, 110), 'Mbit/s')).toEqual([{ value: 110, label: 'line up' }])
+  expect(lineRules(lined(), 'Mbit/s')).toEqual([])
+  // And with no WAN marked as the line, none.
+  expect(lineRules(state(), 'Mbit/s')).toEqual([])
+})
+
+const mac = (n: number) => `02:00:00:00:00:${n.toString(16).padStart(2, '0')}`
+
+/** Seven devices on the mockup's line, the third held to a quarter and the last held and away. */
+function household(): DeviceRow[] {
+  const devices: Device[] = [
+    [mac(1), 'lan0', 10, 1],
+    [mac(2), 'lan0', 412.6, 3.1],
+    [mac(3), 'lan0', 1.2, 27.4],
+    [mac(4), 'lan0', 0.04, 0],
+    [mac(5), 'lan0', 60, 2],
+    [mac(6), 'iot', 0, 0],
+    [mac(7), 'lan0', 0, 0, 3 * 3_600_000],
+  ]
+  const held = lined(900, 110, [throttle(mac(3), 25, 3_600_000), throttle(mac(7), 10)])
+  const [first, second] = reads(devices)
+  const rates = new Map(
+    devices.map(([each, , down, up]) => [each, { mac: each, downBitsPerSec: down * 1_000_000, upBitsPerSec: up * 1_000_000 }]),
+  )
+  expect(first.devices).toHaveLength(7)
+  return rows(second, rates, null, held, UPTIME_SECS * 1000)
+}
+
+test('the five busiest are listed and a held one says so', () => {
+  const five = busiest(household())
+  // Heaviest first by Traffic's own order; the one that is away is not among them.
+  expect(five.map((row) => row.mac)).toEqual([mac(2), mac(3), mac(5), mac(1), mac(4)])
+  expect(busiest([])).toEqual([])
+  const named = household()
+  const nas = named.find((row) => row.mac === mac(3))
+  if (nas !== undefined) {
+    Object.assign(nas, { name: 'nas', named: true, address: '192.168.1.20' })
+  }
+  expect(busyRows(busiest(named)).slice(0, 2)).toEqual([
+    // A device with no lease is called by its hardware address.
+    { mac: mac(2), name: mac(2), named: '', address: '', down: '412.6\u00a0Mbit/s', up: '3.1\u00a0Mbit/s', held: '' },
+    { mac: mac(3), name: 'nas', named: 'yes', address: '192.168.1.20', down: '1.2\u00a0Mbit/s', up: '27.4\u00a0Mbit/s', held: 'Held to 25%' },
+  ])
+  // Each rate in its own unit, and nothing at all as 0.
+  expect(busyRows(busiest(named))[4]).toMatchObject({ down: '40.0\u00a0kbit/s', up: '0' })
 })

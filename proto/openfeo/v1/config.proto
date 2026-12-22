@@ -143,6 +143,15 @@ message Wan {
   }
   // Present when the WAN carries IPv6 (SPEC §7.3); at most one WAN may, until M6.
   Ipv6Wan ipv6 = 7;
+  // What the line carries (SPEC §7.8); absent when the owner has not said.
+  Shaping shaping = 9;
+}
+
+// What the line carries in each direction (SPEC §7.8, `[wans.shaping]` in §8.2). A throttle is
+// a share of these (§7.5), and from M6 CAKE's bandwidth is `upload_kbit`.
+message Shaping {
+  optional uint32 download_kbit = 1;
+  optional uint32 upload_kbit = 2;
 }
 
 // The IPv6 side of a WAN (SPEC §7.3, `[wans.ipv6]` in §8.2).
@@ -338,4 +347,20 @@ message Dhcp4ServerLease {
 message Dhcp4ServerLeases {
   string lan = 1;
   repeated Dhcp4ServerLease leases = 2;
+}
+
+// One throttle as `/state/throttles.toml` keeps it (SPEC §5.2, §7.5).
+message StoredThrottle {
+  string mac = 1;
+  // 1 to 99.
+  uint32 percent = 2;
+  // What it was given; 0 for until it is lifted.
+  uint32 secs = 3;
+  // When it ends, on the wall clock; absent for one that lasts until it is lifted.
+  optional uint64 ends_unix = 4;
+}
+
+// Every device held to a share of the line.
+message Throttles {
+  repeated StoredThrottle throttles = 1;
 }

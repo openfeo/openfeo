@@ -106,3 +106,25 @@ test('a config event with a field it does not know is shown as it came', () => {
   expect(text(said('config.reverted'))).toBe('config.reverted')
   expect(text(said('config.exported'))).toBe('config.exported')
 })
+
+test('a throttle made, lifted and run out is said of the device it was', () => {
+  const mac = '02:00:00:00:00:0a'
+  expect(text(said('traffic.throttled', { mac, percent: '25', secs: '7200' }))).toBe('02:00:00:00:00:0a was throttled to 25% of the line for 2 hours.')
+  expect(text(said('traffic.throttled', { mac, percent: '10', secs: '60' }))).toBe('02:00:00:00:00:0a was throttled to 10% of the line for 1 minute.')
+  expect(text(said('traffic.throttled', { mac, percent: '75', secs: '0' }))).toBe('02:00:00:00:00:0a was throttled to 75% of the line until it is lifted.')
+  expect(text(said('traffic.lifted', { mac, why: 'asked' }))).toBe('The throttle of 02:00:00:00:00:0a was lifted.')
+  expect(text(said('traffic.lifted', { mac, why: 'ran out' }))).toBe('The throttle of 02:00:00:00:00:0a ran out.')
+  // The device is what a machine produced; the rest is the panel's words.
+  expect(mono(said('traffic.throttled', { mac, percent: '25', secs: '7200' }))).toEqual([mac])
+  expect(mono(said('traffic.lifted', { mac, why: 'asked' }))).toEqual([mac])
+})
+
+test('a traffic event with a field it does not know is shown as it came', () => {
+  const mac = '02:00:00:00:00:0a'
+  expect(text(said('traffic.throttled', { mac, percent: 'most', secs: '7200' }))).toBe('traffic.throttled mac=02:00:00:00:00:0a percent=most secs=7200')
+  expect(text(said('traffic.throttled', { mac, percent: '25' }))).toBe('traffic.throttled mac=02:00:00:00:00:0a percent=25')
+  expect(text(said('traffic.throttled', { percent: '25', secs: '60' }))).toBe('traffic.throttled percent=25 secs=60')
+  expect(text(said('traffic.lifted', { mac, why: 'replaced' }))).toBe('traffic.lifted mac=02:00:00:00:00:0a why=replaced')
+  expect(text(said('traffic.lifted', { why: 'asked' }))).toBe('traffic.lifted why=asked')
+  expect(text(said('traffic.counted', { mac }))).toBe('traffic.counted mac=02:00:00:00:00:0a')
+})

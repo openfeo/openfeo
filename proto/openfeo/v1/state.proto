@@ -22,6 +22,53 @@ message State {
   repeated AddressState addresses = 6;
   // What the DNS forwarder is asking.
   DnsState dns = 7;
+  // Every throttle the router holds, in force or not, in the order of their addresses.
+  repeated Throttle throttles = 8;
+}
+
+// One device held to a share of the line (SPEC §7.5).
+message Throttle {
+  string mac = 1;
+  // The share, 1 to 99.
+  uint32 percent = 2;
+  // When it ends, on the clock that counts from the kernel's boot; absent for one that lasts
+  // until it is lifted.
+  optional uint64 ends_uptime_ms = 3;
+  // The caps the kernel holds, in bits a second; both zero while it is not in force.
+  uint64 down_bps = 4;
+  uint64 up_bps = 5;
+  // Why it is not in force; unspecified when it is.
+  ThrottleIdle idle = 6;
+}
+
+enum ThrottleIdle {
+  THROTTLE_IDLE_UNSPECIFIED = 0;
+  // The line's speed is not known in both directions.
+  THROTTLE_IDLE_NO_LINE_SPEED = 1;
+  // The kernel does not have the caps: not yet since the router started, or it refused them.
+  THROTTLE_IDLE_NOT_APPLIED = 2;
+}
+
+// One read of every device's counters (SPEC §7.5, §10): the topic `traffic`, and what
+// `GetTraffic` answers.
+message Traffic {
+  // When they were read, on the clock of `Counters.monotonic_ms`.
+  uint64 monotonic_ms = 1;
+  // Every device seen in the last five minutes and every throttled one, in the order of their
+  // addresses.
+  repeated DeviceTraffic devices = 2;
+}
+
+message DeviceTraffic {
+  string mac = 1;
+  // The LAN it was last seen on, by name; empty when the router does not know.
+  string lan = 2;
+  // Bytes to and from the device through a WAN since the router started. They only grow while
+  // the device stays listed.
+  uint64 down_bytes = 3;
+  uint64 up_bytes = 4;
+  // When either last moved, on the same clock; absent when not since the router started.
+  optional uint64 seen_monotonic_ms = 5;
 }
 
 // The resolvers the forwarder sends to what it cannot answer itself.
@@ -173,6 +220,11 @@ message WanState {
   bool default4 = 15;
   // Carries the IPv6 default route.
   bool default6 = 16;
+  // What the config says the line carries; absent when it does not say.
+  optional uint32 line_download_kbit = 17;
+  optional uint32 line_upload_kbit = 18;
+  // This WAN is "the line": the one a throttle is a share of. One WAN at most.
+  bool line = 19;
 }
 
 message LanState {

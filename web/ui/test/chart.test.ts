@@ -3,7 +3,7 @@
 
 import { expect, test } from 'vitest'
 
-import { areaPath, ceiling, levels, linePath, type ChartPoint } from '../src/chart'
+import { areaPath, ceiling, levels, linePath, ruleHeight, type ChartPoint } from '../src/chart'
 
 // The chart's geometry (ThroughputChart.md): a scale that stays still, straight segments, and
 // a gap that is left undrawn. In a box 720 wide the plot runs from x 0 to 672 and from y 12
@@ -73,4 +73,17 @@ test('the fill closes each run down to the axis', () => {
 
 test('the plot follows the width it is given', () => {
   expect(linePath([[point(0, 0), point(100, 100)]], 'rx', 0, 100, 100, 1048)).toBe('M0 196 L1000 12')
+})
+
+test('a rule has a height only within the scale', () => {
+  expect(ruleHeight(900, 1000)).toBe(30.4)
+  expect(ruleHeight(1000, 1000)).toBe(12)
+  // Above the top, at nothing, under it, and no number at all: no place in the plot.
+  expect([1000.5, 0, -5, Number.NaN, Number.POSITIVE_INFINITY].map((value) => ruleHeight(value, 1000))).toEqual([
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  ])
 })

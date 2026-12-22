@@ -22,7 +22,23 @@ import { useRoute, useRouter } from 'vue-router'
 import { CONFIG } from '../config'
 import { FIELDS, forgetFrom, listText, numberText, pageFields, parseList, toNumber, under } from '../fields'
 import { LIVE } from '../live'
-import { ipv6On, newWan, portOptions, setIpv6, setType, typeOf, WAN_FIELDS, wanProblems, type WanType } from '../model/wan'
+import {
+  ipv6On,
+  LINE_PATHS,
+  mbitText,
+  newWan,
+  portOptions,
+  setIpv6,
+  setLineSpeed,
+  setType,
+  speedShown,
+  toKbit,
+  typeOf,
+  WAN_FIELDS,
+  wanProblems,
+  type LineField,
+  type WanType,
+} from '../model/wan'
 import NameDialog from '../parts/NameDialog.vue'
 import RefusedList from '../parts/RefusedList.vue'
 import SettingField from '../parts/SettingField.vue'
@@ -70,13 +86,25 @@ const PHASES: Partial<Record<WanPhase, { text: string; tone: Tone }>> = {
   [WanPhase.DOWN]: { text: 'down', tone: 'danger' },
 }
 
+/** What the speeds' fields of the WAN at a place hold as typed: a text that is no speed is nowhere else. */
+function speedsTyped(prefix: string): Partial<Record<LineField, string>> {
+  const typed: Partial<Record<LineField, string>> = {}
+  for (const field of ['download', 'upload'] as const) {
+    const text = fields.typed.get(`${prefix}.${LINE_PATHS[field]}`)
+    if (text !== undefined) {
+      typed[field] = text
+    }
+  }
+  return typed
+}
+
 /** Whether a WAN has something wrong that is being shown: the router said so, or a field that was left says so. */
 function troubled(at: number): boolean {
   const prefix = `wans[${at}]`
   const typed = wans.value[at]
   return (
     store.violations.value.some((violation) => under(violation.path, prefix)) ||
-    (typed !== undefined && Object.keys(wanProblems(typed)).some((path) => fields.left.has(`${prefix}.${path}`)))
+    (typed !== undefined && Object.keys(wanProblems(typed, speedsTyped(prefix))).some((path) => fields.left.has(`${prefix}.${path}`)))
   )
 }
 
@@ -105,7 +133,7 @@ const unplaced = computed(() =>
  */
 const elsewhere = computed(() => store.violations.value.filter((violation) => !under(violation.path, at.value)))
 
-const local = computed(() => (wan.value === undefined ? {} : wanProblems(wan.value)))
+const local = computed(() => (wan.value === undefined ? {} : wanProblems(wan.value, speedsTyped(at.value))))
 /** Whether a field of this WAN is showing something wrong. */
 function wrong(field: string): boolean {
   const path = `${at.value}.${field}`
@@ -135,6 +163,19 @@ function change(edit: (wan: Wan) => void): void {
       edit(shown)
     }
   })
+}
+
+// ---- What the line carries: typed in Mbit/s, kept in kbit/s ----
+
+const SPEED_HELP = 'In Mbit/s, such as 900 or 18.5. Leave empty if you do not know it.'
+const speedOf = (of: Wan | undefined, field: LineField) => (field === 'download' ? of?.shaping?.downloadKbit : of?.shaping?.uploadKbit)
+/** What a speed's field shows: what was typed there while it means what is kept, a text that is no speed included. */
+function speedText(field: LineField): string {
+  return speedShown(fields.typed.get(`${at.value}.${LINE_PATHS[field]}`), speedOf(wan.value, field))
+}
+function setSpeed(field: LineField, text: string): void {
+  fields.typed.set(`${at.value}.${LINE_PATHS[field]}`, text)
+  change((shown) => setLineSpeed(shown, field, toKbit(text), base.value))
 }
 
 function show(name: string): void {
@@ -380,6 +421,28 @@ function remove(): void {
               />
             </OfoAdvanced>
           </template>
+        </OfoFormSection>
+
+        <OfoFormSection
+          title="Line speed"
+          text="What the line carries, from your contract or a speed test. The router cannot read it off the line. A throttle is a share of these, and the dashboard shows how full the line is."
+        >
+          <SettingField
+            v-for="speed in [
+              { field: 'download', label: 'Download' },
+              { field: 'upload', label: 'Upload' },
+            ] as const"
+            :key="speed.field"
+            :label="speed.label"
+            :path="`${at}.${LINE_PATHS[speed.field]}`"
+            :value="speedText(speed.field)"
+            :means="mbitText(speedOf(wan, speed.field))"
+            :was="base === undefined ? undefined : mbitText(speedOf(base, speed.field))"
+            :problem="local[LINE_PATHS[speed.field]]"
+            :help="SPEED_HELP"
+            mono
+            @update="(text) => setSpeed(speed.field, text)"
+          />
         </OfoFormSection>
 
         <div class="page__foot">

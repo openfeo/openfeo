@@ -28,6 +28,7 @@ import {
 } from '@openfeo/client'
 
 import { durationWords } from './format'
+import { LINE_PATHS, mbitText } from './wan'
 
 /** One line of the dialog: whose setting, what it is called, what it was and what it becomes. */
 export interface Change {
@@ -235,6 +236,10 @@ function wanSettings(base: Wan, draft: Wan): Setting[] {
       differing(found, setting.what, before.get(setting.what) ?? '', setting.value, setting.field)
     }
   }
+  // What the line carries, in the unit it is typed in.
+  const speed = (kbit: number | undefined) => (kbit === undefined ? '' : `${mbitText(kbit)} Mbit/s`)
+  differing(found, 'line speed, download', speed(base.shaping?.downloadKbit), speed(draft.shaping?.downloadKbit), LINE_PATHS.download)
+  differing(found, 'line speed, upload', speed(base.shaping?.uploadKbit), speed(draft.shaping?.uploadKbit), LINE_PATHS.upload)
   return found
 }
 

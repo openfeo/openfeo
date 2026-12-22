@@ -38,6 +38,7 @@ wans:
     gateway4: 203.0.113.1
     mtu: 1500
     default4: true
+    line: true
 lans:
   - name: lan0
     interface: br-lan0

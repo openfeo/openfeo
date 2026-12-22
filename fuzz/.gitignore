@@ -30,5 +30,11 @@ corpus/api_host/*
 !corpus/api_assets/
 corpus/api_assets/*
 !corpus/api_assets/seed-*.bin
+!corpus/traffic_listing/
+corpus/traffic_listing/*
+!corpus/traffic_listing/seed-*.bin
+!corpus/throttles_toml/
+corpus/throttles_toml/*
+!corpus/throttles_toml/seed-*.bin
 artifacts
 coverage

@@ -65,6 +65,10 @@ enum Cmd {
     /// cannot load `8021q`, 1 on any other error.
     #[command(hide = true)]
     ProbeVlan,
+    /// Internal: inside the sandbox, exit 0 if the kernel takes an nftables chain on a device's
+    /// way out (the netdev egress hook), 3 if it does not, 1 on any other error.
+    #[command(hide = true)]
+    ProbeEgress,
     /// Internal: inside the sandbox, exit 0 if `/dev/ppp` opens (`ppp_generic` wants
     /// `CAP_NET_ADMIN` in the opener's user namespace, so the probe must run where the
     /// scenarios do), 3 if it does not.
@@ -110,6 +114,7 @@ fn main() -> ExitCode {
         Cmd::CheckSandbox => sandbox::enter().map(|()| ExitCode::SUCCESS),
         Cmd::ProbeNft => probe_nft(),
         Cmd::ProbeVlan => probe_vlan(),
+        Cmd::ProbeEgress => probe_egress(),
         Cmd::ProbePpp => probe_ppp(),
         Cmd::DhcpClient {
             iface,
@@ -441,6 +446,12 @@ fn probe_vlan() -> Result<ExitCode> {
     probe_exit(vlanprobe::require_vlan_links())
 }
 
+/// `probe-egress`: enter the sandbox and ask the kernel for a chain on a device's way out.
+fn probe_egress() -> Result<ExitCode> {
+    sandbox::enter()?;
+    probe_exit(nftprobe::require_netdev_egress())
+}
+
 /// A probe's answer as an exit code: success, [`PROBE_SKIP`] for a [`scenario::Skip`] (printed
 /// on stderr for the parent to show), or the error itself.
 fn probe_exit(result: Result<()>) -> Result<ExitCode> {
@@ -482,9 +493,15 @@ fn report_sandbox_probes(
             Ok(()) => report("802.1Q VLAN links", true, ""),
             Err(detail) => report("802.1Q VLAN links", false, &format!(" ({detail})")),
         }
+        // The traffic scenarios (SPEC §7.5) skip without it, as the nft ones do above.
+        match probe_in_child("probe-egress")? {
+            Ok(()) => report("nft netdev egress hook", true, ""),
+            Err(detail) => report("nft netdev egress hook", false, &format!(" ({detail})")),
+        }
     } else {
         report("nft ct/fib/nat expressions", false, needs_userns);
         report("802.1Q VLAN links", false, needs_userns);
+        report("nft netdev egress hook", false, needs_userns);
     }
     Ok(())
 }

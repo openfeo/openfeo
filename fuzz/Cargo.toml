@@ -18,6 +18,9 @@ http = "1"
 http-body-util = "0.1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 openfeo-world = { path = "../crates/openfeo-world" }
+# For the traffic_listing target: the reader of a counter set's listing, and the JSON it reads.
+openfeo-reconcile = { path = "../crates/openfeo-reconcile" }
+serde_json = "1"
 openfeo-proto-dhcp4 = { path = "../crates/openfeo-proto-dhcp4" }
 # The oracle for the differential DHCPv4 target; a fuzz dependency only, never shipped.
 dhcproto = "0.15"
@@ -211,6 +214,20 @@ bench = false
 [[bin]]
 name = "api_assets"
 path = "fuzz_targets/api_assets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "traffic_listing"
+path = "fuzz_targets/traffic_listing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "throttles_toml"
+path = "fuzz_targets/throttles_toml.rs"
 test = false
 doc = false
 bench = false

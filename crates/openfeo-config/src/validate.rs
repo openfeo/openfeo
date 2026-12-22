@@ -13,8 +13,8 @@ use ipnet::{Ipv4Net, Ipv6Net};
 
 use crate::rules;
 use crate::{
-    Config, DhcpWan, Dns, Firewall, Ipv6Wan, LanDhcp, PortMap, PppoeWan, Record, StaticLease,
-    StaticWan, System, Wan, portname, wan,
+    Config, DhcpWan, Dns, Firewall, Ipv6Wan, LanDhcp, PortMap, PppoeWan, Record, Shaping,
+    StaticLease, StaticWan, System, Wan, portname, wan,
 };
 
 /// What kind of rule a [`Violation`] breaks. Displays as its `snake_case` name.
@@ -34,6 +34,8 @@ pub enum Code {
     AdminHash,
     /// A VLAN id outside 1-4094 on a WAN or a tagged LAN member.
     InvalidVlan,
+    /// A line's speed outside [`LINE_KBIT_MIN`] to [`LINE_KBIT_MAX`] (`[wans.shaping]`).
+    LineSpeed,
     /// A tagged LAN member on a port that is a WAN (a port is a WAN or carries LANs, not both).
     PortRoleConflict,
     /// Two subnets that overlap.
@@ -149,6 +151,11 @@ pub const MAX_LAN_NAME: usize = 15 - "br-".len();
 /// Longest WAN name: `ppp-<wan>` (M3) must fit the kernel's 15-byte interface name.
 pub const MAX_WAN_NAME: usize = 15 - "ppp-".len();
 
+/// The least a line may be said to carry, in kbit/s (SPEC §7.8).
+pub const LINE_KBIT_MIN: u32 = 64;
+/// The most, in kbit/s: 100 Gbit/s.
+pub const LINE_KBIT_MAX: u32 = 100_000_000;
+
 /// Longest host name sent as DHCP option 12 (RFC 1035 §2.3.4).
 pub const MAX_HOSTNAME: usize = 253;
 /// Longest vendor class sent as DHCP option 60 (one option's payload).
@@ -210,6 +217,7 @@ impl Code {
             Code::UnknownPort => "unknown_port",
             Code::PortUsedTwice => "port_used_twice",
             Code::InvalidVlan => "invalid_vlan",
+            Code::LineSpeed => "line_speed",
             Code::PortRoleConflict => "port_role_conflict",
             Code::Overlap => "overlap",
             Code::GatewayOutsideSubnet => "gateway_outside_subnet",
@@ -355,6 +363,9 @@ pub fn validate(config: &Config, ports: &PortMap) -> Vec<Violation> {
                 &mut ipv6_wans,
                 lans_have_ipv6,
             );
+        }
+        if let Some(shaping) = &wan.shaping {
+            line_speeds(&mut report, &path, shaping);
         }
         match &wan.kind {
             None => report.push(
@@ -820,6 +831,23 @@ fn static_wan(report: &mut Report, pools: &mut Pools<'_>, path: &str, s: &Static
     }
     if let Some(net) = net {
         pools.subnets.push((format!("{path}.static.address"), net));
+    }
+}
+
+/// `[wans.shaping]` (SPEC §7.8): each speed that is given lies in [`LINE_KBIT_MIN`] to
+/// [`LINE_KBIT_MAX`]. Either may be given without the other.
+fn line_speeds(report: &mut Report, path: &str, shaping: &Shaping) {
+    for (field, kbit) in [
+        ("download_kbit", shaping.download_kbit),
+        ("upload_kbit", shaping.upload_kbit),
+    ] {
+        if kbit.is_some_and(|kbit| !(LINE_KBIT_MIN..=LINE_KBIT_MAX).contains(&kbit)) {
+            report.push(
+                format!("{path}.shaping.{field}"),
+                Code::LineSpeed,
+                "a line's speed is from 0.064 to 100000 Mbit/s".to_owned(),
+            );
+        }
     }
 }
 
@@ -1928,6 +1956,7 @@ mod tests {
                 dns: dns.iter().map(|s| (*s).to_owned()).collect(),
             })),
             ipv6: None,
+            shaping: None,
         }
     }
 
@@ -1942,6 +1971,7 @@ mod tests {
                 vendor_class: vendor_class.into(),
             })),
             ipv6: None,
+            shaping: None,
         }
     }
 
@@ -1995,6 +2025,7 @@ mod tests {
                 ac: ac.into(),
             })),
             ipv6: None,
+            shaping: None,
         }
     }
 
@@ -3634,5 +3665,100 @@ mod ipv6_tests {
             vec![("firewall.rules[1]".to_owned(), Code::OverlappingRules)]
         );
         assert_eq!(found(&rules("192.168.1.10", "2001:db8:1:222::10")), vec![]);
+    }
+}
+
+#[cfg(test)]
+mod line_speed_tests {
+    use super::*;
+    use crate::{PortMap, PortMapEntry};
+
+    fn live() -> PortMap {
+        PortMap {
+            ports: ["pci-0000:00:03.0", "pci-0000:00:04.0", "pci-0000:00:05.0"]
+                .iter()
+                .enumerate()
+                .map(|(i, id)| PortMapEntry {
+                    id: (*id).to_owned(),
+                    name: format!("p{i}"),
+                })
+                .collect(),
+        }
+    }
+
+    /// One WAN and one LAN, with `tail` after the WAN's own tables: a `[wans.shaping]` or
+    /// nothing.
+    fn text(tail: &str) -> String {
+        format!(
+            "config_version = 1\n[[wans]]\nname = \"wan0\"\nport = \"p0\"\n[wans.dhcp]\n\
+             hostname = \"lab\"\n{tail}\n[[lans]]\nname = \"lan0\"\nports = [\"p2\"]\n\
+             ipv4 = \"192.168.1.1/24\"\n"
+        )
+    }
+
+    fn with(tail: &str) -> Config {
+        crate::file::parse(&text(tail)).expect("test config parses")
+    }
+
+    fn codes(config: &Config) -> Vec<(String, Code)> {
+        validate(config, &live())
+            .iter()
+            .map(|v| (v.path.clone(), v.code))
+            .collect()
+    }
+
+    #[test]
+    fn a_wan_may_say_what_its_line_carries() {
+        let none = with("");
+        assert_eq!(none.wans[0].shaping, None);
+        assert_eq!(codes(&none), vec![]);
+
+        let both = with("[wans.shaping]\ndownload_kbit = 900000\nupload_kbit = 110000");
+        let shaping = both.wans[0].shaping.as_ref().expect("the table was read");
+        assert_eq!(shaping.download_kbit, Some(900_000));
+        assert_eq!(shaping.upload_kbit, Some(110_000));
+        assert_eq!(codes(&both), vec![]);
+
+        let one = with("[wans.shaping]\nupload_kbit = 110000");
+        let shaping = one.wans[0].shaping.as_ref().expect("the table was read");
+        assert_eq!(shaping.download_kbit, None);
+        assert_eq!(shaping.upload_kbit, Some(110_000));
+        assert_eq!(codes(&one), vec![]);
+    }
+
+    #[test]
+    fn a_line_speed_out_of_range_is_said_at_its_own_field() {
+        assert_eq!(
+            codes(&with(
+                "[wans.shaping]\ndownload_kbit = 63\nupload_kbit = 64"
+            )),
+            vec![("wans[0].shaping.download_kbit".to_owned(), Code::LineSpeed)]
+        );
+        assert_eq!(
+            codes(&with(
+                "[wans.shaping]\ndownload_kbit = 100000000\nupload_kbit = 100000001"
+            )),
+            vec![("wans[0].shaping.upload_kbit".to_owned(), Code::LineSpeed)]
+        );
+        assert_eq!(
+            codes(&with("[wans.shaping]\ndownload_kbit = 0\nupload_kbit = 0")),
+            vec![
+                ("wans[0].shaping.download_kbit".to_owned(), Code::LineSpeed),
+                ("wans[0].shaping.upload_kbit".to_owned(), Code::LineSpeed),
+            ]
+        );
+        assert_eq!(LINE_KBIT_MIN, 64);
+        assert_eq!(LINE_KBIT_MAX, 100_000_000);
+        assert_eq!(Code::LineSpeed.to_string(), "line_speed");
+    }
+
+    /// CAKE's own fields join the table in M6 (SPEC §7.8); until then they are unknown keys,
+    /// refused like any other.
+    #[test]
+    fn an_unknown_key_under_shaping_is_refused() {
+        let refused = crate::file::parse(&text(
+            "[wans.shaping]\nupload_kbit = 110000\nlink = \"ethernet\"",
+        ));
+        assert!(refused.is_err(), "{refused:?}");
     }
 }

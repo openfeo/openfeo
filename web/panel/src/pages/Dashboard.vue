@@ -1,21 +1,26 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 <!-- Copyright (C) 2026 Andrew Newton -->
 <script setup lang="ts">
-import { OfoCard, OfoChart, OfoDataTable, OfoInterfaceCard, OfoPageHeader, OfoPortStrip, OfoSegmented, OfoSkeleton, OfoStatTile } from '@openfeo/ui'
-import { computed, inject, ref } from 'vue'
+import { OfoCard, OfoChart, OfoDataTable, OfoInterfaceCard, OfoPageHeader, OfoPortStrip, OfoSegmented, OfoSkeleton, OfoStatTile, OfoStatusPill } from '@openfeo/ui'
+import { computed, inject, onBeforeUnmount, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { LIVE } from '../live'
 import { drawn, marks, OPENING, peak, rangeOf, RANGES, ticks, type Range } from '../model/chart'
-import { addresses, cards, defaultWan, headline, ports, tiles } from '../model/dashboard'
+import { addresses, busiest, busyRows, cards, defaultWan, headline, lineRules, ports, tiles } from '../model/dashboard'
 import { sentence, when } from '../model/events'
+import { DASH } from '../model/format'
 import { justJoined, leaseRows, newestFirst } from '../model/leases'
+import { lineOf, rows as devicesOf } from '../model/traffic'
 import { PAGES } from '../routes'
 
 // The dashboard (SPEC §8.4): read-only and live. What it says and how it says it is
 // model/; this arranges it. What it shows is what the shell hears from the router.
 const live = inject(LIVE)!
 const { state, now, sinceBootMs } = live
+
+// Who is filling the line is followed while the dashboard is shown, as the Traffic page does.
+onBeforeUnmount(live.followTraffic())
 
 /**
  * The right edge of every chart, on the router's boot clock: its uptime by now, or the newest
@@ -43,20 +48,47 @@ const RANGE_CHOICES = RANGES.map(({ value, label }) => ({ value, label }))
 function choose(chosen: string): void {
   range.value = rangeOf(chosen as Range).value
 }
-const charts = computed(() =>
-  state.value === null
-    ? null
-    : state.value.wans.map((wan) => ({
-        title: wan.name,
-        label: `Download and upload on ${wan.name} over ${rangeOf(range.value).words}`,
-        // A WAN the router has kept nothing of (a PPPoE WAN with no session in the hour: its
-        // interface is named all the while, and is there only during one) has an empty plot.
-        ...drawn(live.samples.value.get(wan.interface) ?? [], range.value, edgeMs.value, live.rates.value?.get(wan.interface)),
-        marks: marks(live.events.value, wan.name, range.value, edgeMs.value, sinceBootMs.value, now.value),
-        ticks: ticks(range.value, edgeMs.value, sinceBootMs.value, now.value),
-        note: live.historyFailed.value ? 'The last hour could not be read from the router. The line starts from when this page was opened.' : undefined,
-      })),
-)
+const charts = computed(() => {
+  const said = state.value
+  if (said === null) {
+    return null
+  }
+  const line = lineOf(said)?.wan.name
+  return said.wans.map((wan) => {
+    // A WAN the router has kept nothing of (a PPPoE WAN with no session in the hour: its
+    // interface is named all the while, and is there only during one) has an empty plot.
+    const picture = drawn(live.samples.value.get(wan.interface) ?? [], range.value, edgeMs.value, live.rates.value?.get(wan.interface))
+    return {
+      title: wan.name,
+      label: `Download and upload on ${wan.name} over ${rangeOf(range.value).words}`,
+      ...picture,
+      marks: marks(live.events.value, wan.name, range.value, edgeMs.value, sinceBootMs.value, now.value),
+      ticks: ticks(range.value, edgeMs.value, sinceBootMs.value, now.value),
+      // What the line is said to carry, on the line's own chart, to read the hour against.
+      rules: wan.name === line ? lineRules(said, picture.unit) : [],
+      note: live.historyFailed.value ? 'The last hour could not be read from the router. The line starts from when this page was opened.' : undefined,
+    }
+  })
+})
+
+// ---- Who is filling the line ----
+
+const devices = computed(() => {
+  const traffic = live.traffic.value
+  if (state.value === null || traffic === null) {
+    return []
+  }
+  return devicesOf(traffic, live.deviceRates.value, live.leases.value, state.value, sinceBootMs.value ?? Number(traffic.monotonicMs))
+})
+/** How many devices are here: a held one that is away is on the Traffic page and not counted. */
+const here = computed(() => devices.value.filter((device) => device.away === undefined).length)
+const busy = computed(() => busyRows(busiest(devices.value)))
+const BUSY_COLUMNS = [
+  { key: 'name', label: 'Device' },
+  { key: 'address', label: 'Address', mono: true },
+  { key: 'down', label: 'Down', num: true },
+  { key: 'up', label: 'Up', num: true },
+]
 
 /** How many of the newest leases the dashboard lists; the Leases page has them all. */
 const NEWEST = 5
@@ -128,6 +160,23 @@ const happened = computed(() =>
       <OfoSkeleton :width="40" />
       <OfoSkeleton size="lg" :width="80" />
     </div>
+
+    <!-- Absent until a device has crossed the line: most of the time on a quiet router there is nobody to list. -->
+    <OfoCard v-if="busy.length > 0" title="Busiest devices">
+      <template #actions>
+        <RouterLink class="dash__more" :to="PAGES.traffic">{{ here === 1 ? '1 device' : `All ${here} devices` }}</RouterLink>
+      </template>
+      <OfoDataTable class="dash__busiest" :columns="BUSY_COLUMNS" :rows="busy" row-key="mac">
+        <template #cell-name="{ row, value }">
+          <span :class="{ 'ofo-mono': row.named === '' }">{{ value }}</span>
+          <OfoStatusPill v-if="row.held !== ''" class="dash__held" tone="info">{{ row.held }}</OfoStatusPill>
+        </template>
+        <template #cell-address="{ value }">
+          <span v-if="value === ''" class="ofo-muted">{{ DASH }}</span>
+          <template v-else>{{ value }}</template>
+        </template>
+      </OfoDataTable>
+    </OfoCard>
 
     <div class="ofo-grid ofo-grid--3">
       <template v-if="interfaces">

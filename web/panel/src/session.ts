@@ -32,6 +32,9 @@ export type PanelRouter = Pick<
   | 'reboot'
   | 'dumpRoutes'
   | 'logs'
+  | 'getTraffic'
+  | 'throttleDevice'
+  | 'liftThrottle'
 >
 
 export type Screen = 'first-password' | 'config-unreadable' | 'login' | 'dashboard'

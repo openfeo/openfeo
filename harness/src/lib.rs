@@ -22,6 +22,7 @@ pub mod relay;
 pub mod sandbox;
 pub mod scenario;
 pub mod statedisk;
+pub mod traffic;
 pub mod tun;
 pub mod vlanprobe;
 pub mod web;

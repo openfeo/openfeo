@@ -46,6 +46,7 @@ wans:
       - "2001:db8:100::/56"
     default4: true
     default6: true
+    line: true
 lans:
   - name: lan0
     interface: br-lan0

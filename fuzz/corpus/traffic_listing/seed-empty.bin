@@ -1,0 +1,1 @@
+{"nftables":[{"metainfo":{"version":"1.1.7","release_name":"x","json_schema_version":1}},{"set":{"family":"inet","name":"dev_up","table":"openfeo_traffic","type":["ifname","ether_addr"],"handle":4,"size":4096,"flags":["timeout","dynamic"],"timeout":300,"stmt":[{"counter":null}]}}]}

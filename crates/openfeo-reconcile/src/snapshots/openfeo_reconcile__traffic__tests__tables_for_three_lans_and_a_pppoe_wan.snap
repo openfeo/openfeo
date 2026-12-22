@@ -1,0 +1,241 @@
+---
+source: crates/openfeo-reconcile/src/traffic.rs
+expression: tables
+---
+- add:
+    table:
+      family: inet
+      name: openfeo_traffic
+- delete:
+    table:
+      family: inet
+      name: openfeo_traffic
+- add:
+    table:
+      family: inet
+      name: openfeo_traffic
+- add:
+    set:
+      elem:
+        - ppp-wan0
+      family: inet
+      name: wan_if
+      table: openfeo_traffic
+      type: ifname
+- add:
+    set:
+      elem:
+        - br-guest
+        - br-lan0
+        - br-trusted
+      family: inet
+      name: lan_if
+      table: openfeo_traffic
+      type: ifname
+- add:
+    set:
+      family: inet
+      flags:
+        - timeout
+        - dynamic
+      name: dev_up
+      size: 4096
+      stmt:
+        - counter: ~
+      table: openfeo_traffic
+      timeout: 300
+      type:
+        - ifname
+        - ether_addr
+- add:
+    map:
+      family: inet
+      map: limit
+      name: held_up
+      size: 4096
+      table: openfeo_traffic
+      type: ether_addr
+- add:
+    chain:
+      family: inet
+      hook: forward
+      name: forward
+      policy: accept
+      prio: 10
+      table: openfeo_traffic
+      type: filter
+- add:
+    rule:
+      chain: forward
+      expr:
+        - match:
+            left:
+              meta:
+                key: iifname
+            op: "=="
+            right: "@wan_if"
+        - match:
+            left:
+              meta:
+                key: oifname
+            op: "=="
+            right: "@lan_if"
+        - mangle:
+            key:
+              meta:
+                key: mark
+            value:
+              "|":
+                - meta:
+                    key: mark
+                - 1073741824
+      family: inet
+      table: openfeo_traffic
+- add:
+    rule:
+      chain: forward
+      expr:
+        - match:
+            left:
+              meta:
+                key: iifname
+            op: "=="
+            right: "@lan_if"
+        - match:
+            left:
+              meta:
+                key: oifname
+            op: "=="
+            right: "@wan_if"
+        - limit:
+            map:
+              data: "@held_up"
+              key:
+                payload:
+                  field: saddr
+                  protocol: ether
+        - drop: ~
+      family: inet
+      table: openfeo_traffic
+- add:
+    rule:
+      chain: forward
+      expr:
+        - match:
+            left:
+              meta:
+                key: iifname
+            op: "=="
+            right: "@lan_if"
+        - match:
+            left:
+              meta:
+                key: oifname
+            op: "=="
+            right: "@wan_if"
+        - set:
+            elem:
+              concat:
+                - meta:
+                    key: iifname
+                - payload:
+                    field: saddr
+                    protocol: ether
+            op: update
+            set: "@dev_up"
+      family: inet
+      table: openfeo_traffic
+- add:
+    table:
+      family: netdev
+      name: openfeo_traffic
+- delete:
+    table:
+      family: netdev
+      name: openfeo_traffic
+- add:
+    table:
+      family: netdev
+      name: openfeo_traffic
+- add:
+    set:
+      family: netdev
+      flags:
+        - timeout
+        - dynamic
+      name: dev_down
+      size: 4096
+      stmt:
+        - counter: ~
+      table: openfeo_traffic
+      timeout: 300
+      type:
+        - ifname
+        - ether_addr
+- add:
+    map:
+      family: netdev
+      map: limit
+      name: held_down
+      size: 4096
+      table: openfeo_traffic
+      type: ether_addr
+- add:
+    chain:
+      dev:
+        - br-guest
+        - br-lan0
+        - br-trusted
+      family: netdev
+      hook: egress
+      name: lan_out
+      policy: accept
+      prio: 0
+      table: openfeo_traffic
+      type: filter
+- add:
+    rule:
+      chain: lan_out
+      expr:
+        - match:
+            left:
+              "&":
+                - meta:
+                    key: mark
+                - 1073741824
+            op: "=="
+            right: 1073741824
+        - limit:
+            map:
+              data: "@held_down"
+              key:
+                payload:
+                  field: daddr
+                  protocol: ether
+        - drop: ~
+      family: netdev
+      table: openfeo_traffic
+- add:
+    rule:
+      chain: lan_out
+      expr:
+        - match:
+            left:
+              "&":
+                - meta:
+                    key: mark
+                - 1073741824
+            op: "=="
+            right: 1073741824
+        - set:
+            elem:
+              concat:
+                - meta:
+                    key: oifname
+                - payload:
+                    field: daddr
+                    protocol: ether
+            op: update
+            set: "@dev_down"
+      family: netdev
+      table: openfeo_traffic

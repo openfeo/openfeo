@@ -18,7 +18,7 @@ export interface LinkRate {
 }
 
 /** Bits per second for a byte counter that moved from `before` to `after` in `ms`. */
-function bitsPerSec(before: bigint, after: bigint, ms: number): number {
+export function bitsPerSec(before: bigint, after: bigint, ms: number): number {
   // A counter that went backwards belongs to an interface made anew: no rate for that second.
   return after < before ? 0 : (Number(after - before) * 8_000) / ms
 }

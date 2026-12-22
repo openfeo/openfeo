@@ -9,6 +9,7 @@ import circleAlert from 'lucide-static/icons/circle-alert.svg?raw'
 import circleCheck from 'lucide-static/icons/circle-check.svg?raw'
 import ethernetPort from 'lucide-static/icons/ethernet-port.svg?raw'
 import fileText from 'lucide-static/icons/file-text.svg?raw'
+import gauge from 'lucide-static/icons/gauge.svg?raw'
 import globe from 'lucide-static/icons/globe.svg?raw'
 import info from 'lucide-static/icons/info.svg?raw'
 import layoutDashboard from 'lucide-static/icons/layout-dashboard.svg?raw'
@@ -33,6 +34,7 @@ export const ICONS = {
   'circle-check': shapes(circleCheck),
   'ethernet-port': shapes(ethernetPort),
   'file-text': shapes(fileText),
+  gauge: shapes(gauge),
   globe: shapes(globe),
   info: shapes(info),
   'layout-dashboard': shapes(layoutDashboard),

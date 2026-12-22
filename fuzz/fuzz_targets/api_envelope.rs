@@ -12,7 +12,7 @@ use libfuzzer_sys::fuzz_target;
 use openfeo_api::envelope::{Backend, Conn, Out};
 use openfeo_config::api::Response;
 use openfeo_config::events::Event;
-use openfeo_config::state::{Counters, State};
+use openfeo_config::state::{Counters, State, Traffic};
 
 struct Open;
 
@@ -43,6 +43,7 @@ fuzz_target!(|data: &[u8]| {
         }
         conn.push_state(&State::default());
         conn.push_counters(&Counters::default());
+        conn.push_traffic(&Traffic::default());
         conn.push_event(&Event::default());
         let mut queued = 0;
         while conn.next_out().is_some() {

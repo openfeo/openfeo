@@ -20,7 +20,7 @@ import {
 } from './gen/openfeo/v1/api_pb.js'
 import type { Config } from './gen/openfeo/v1/config_pb.js'
 import type { Event } from './gen/openfeo/v1/events_pb.js'
-import type { ConfigEffect, ConfigViolation, Counters, Leases, LinkHistory, State } from './gen/openfeo/v1/state_pb.js'
+import type { ConfigEffect, ConfigViolation, Counters, Leases, LinkHistory, State, Throttle, Traffic } from './gen/openfeo/v1/state_pb.js'
 import { call, type Http } from './http.js'
 import type { RouterOptions, Timers, WebSocketLike } from './options.js'
 import { Link, type Ask, type Connection, type SessionEnd, type Subscription, type Topic } from './socket.js'
@@ -311,18 +311,55 @@ export class Router {
   }
 
   /**
+   * The newest read of every device's totals through the line (SPEC §7.5): bytes to and from
+   * each device since the router started, for those whose counters moved in the last five
+   * minutes and for every device that is throttled. Nothing before the router's first read.
+   * `deviceRates` makes rates of two reads.
+   */
+  async getTraffic(): Promise<Traffic | undefined> {
+    const reply = await this.#link.request({ case: 'getTraffic', value: {} })
+    if (reply.body.case !== 'getTraffic') {
+      throw new RouterError(ErrorCode.INTERNAL, 'the router answered a call for the traffic with something else')
+    }
+    return reply.body.value.traffic
+  }
+
+  /**
+   * Hold a device to `percent` (1 to 99) of the line's speed, both ways, for `secs` seconds
+   * (at most 2,592,000: thirty days), or until it is lifted when `secs` is 0. It takes effect
+   * at once and is not a change of config: nothing is confirmed, and it outlives a restart.
+   * A device that is already held is held anew. `FAILED_PRECONDITION` when the line's speed
+   * is not set in both directions; `RESOURCE_EXHAUSTED` when 256 devices are held already.
+   * The answer is the throttle as the state carries it.
+   */
+  async throttleDevice(mac: string, percent: number, secs: number): Promise<Throttle> {
+    const reply = await this.#link.request({ case: 'throttleDevice', value: { mac, percent, secs } })
+    if (reply.body.case !== 'throttleDevice' || reply.body.value.throttle === undefined) {
+      throw new RouterError(ErrorCode.INTERNAL, 'the router answered without the throttle')
+    }
+    return reply.body.value.throttle
+  }
+
+  /** Let a device go. One that is not held is let go all the same. */
+  async liftThrottle(mac: string): Promise<void> {
+    await this.#link.request({ case: 'liftThrottle', value: { mac } })
+  }
+
+  /**
    * Listen to a topic until the subscription is closed: `state` is the whole state now and
    * after every change, `leases` the whole lease table now and whenever a lease in it
    * changes, `counters` a sample each second, `events` each event as it happens (with the
    * last `backlog` first; `onLost` when the router had to drop some), `logs` every line of
    * the log written from now on, in batches and at every level (`logMatches` picks; `onLost`
-   * when lines were skipped, by the router or while the socket was away).
+   * when lines were skipped, by the router or while the socket was away), `traffic` every
+   * device's totals each second.
    */
   subscribe(topic: 'state', onPush: (state: State) => void): Subscription
   subscribe(topic: 'leases', onPush: (leases: Leases) => void): Subscription
   subscribe(topic: 'counters', onPush: (counters: Counters) => void): Subscription
   subscribe(topic: 'events', onPush: (event: Event) => void, options?: { backlog?: number; onLost?: () => void }): Subscription
   subscribe(topic: 'logs', onPush: (batch: LogBatch) => void, options?: { onLost?: () => void }): Subscription
+  subscribe(topic: 'traffic', onPush: (traffic: Traffic) => void): Subscription
   subscribe(
     topic: Topic,
     onPush:
@@ -330,7 +367,8 @@ export class Router {
       | ((leases: Leases) => void)
       | ((counters: Counters) => void)
       | ((event: Event) => void)
-      | ((batch: LogBatch) => void),
+      | ((batch: LogBatch) => void)
+      | ((traffic: Traffic) => void),
     options: { backlog?: number; onLost?: () => void } = {},
   ): Subscription {
     switch (topic) {
@@ -344,6 +382,8 @@ export class Router {
         return this.#link.subscribeEvents(onPush as (event: Event) => void, options.backlog ?? 0, options.onLost)
       case 'logs':
         return this.#link.subscribeLogs(onPush as (batch: LogBatch) => void, options.onLost)
+      case 'traffic':
+        return this.#link.subscribeTraffic(onPush as (traffic: Traffic) => void)
     }
   }
 

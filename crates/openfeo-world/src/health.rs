@@ -20,6 +20,8 @@ pub enum Subsystem {
     Routing,
     /// The nft applier (the firewall and NAT ruleset).
     Nft,
+    /// The traffic applier (the per-device counters and caps, SPEC §7.5).
+    Traffic,
     /// The sysctl applier (forwarding levers).
     Sysctl,
     /// Configuration loading.
@@ -37,6 +39,7 @@ impl Subsystem {
             Subsystem::Links => "links",
             Subsystem::Routing => "routing",
             Subsystem::Nft => "nft",
+            Subsystem::Traffic => "traffic",
             Subsystem::Sysctl => "sysctl",
             Subsystem::Config => "config",
             Subsystem::Supervisor => "supervisor",
@@ -138,6 +141,16 @@ mod tests {
             dead_tasks: dead.iter().map(|name| (*name).to_owned()).collect(),
             wedged: Vec::new(),
         }
+    }
+
+    /// The traffic tables are a subsystem of their own: refused, they degrade the router to the
+    /// API and leave the heartbeat alone, as the firewall's do.
+    #[test]
+    fn the_traffic_tables_report_under_their_own_name() {
+        assert_eq!(Subsystem::Traffic.to_string(), "traffic");
+        let refused = report(&[Subsystem::Traffic], &[]);
+        assert!(refused.is_healthy());
+        assert_eq!(refused.view().unhealthy, ["traffic"]);
     }
 
     #[test]
