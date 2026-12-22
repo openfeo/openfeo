@@ -275,6 +275,10 @@ const SCENARIOS: &[Scenario] = &[
         name: "a_tagged_lan_and_a_second_lan_are_counted_and_capped",
         run: a_tagged_lan_and_a_second_lan_are_counted_and_capped,
     },
+    Scenario {
+        name: "the_javascript_client_reads_traffic_and_throttles_from_the_lan",
+        run: the_javascript_client_reads_traffic_and_throttles_from_the_lan,
+    },
 ];
 
 // --- who is using the line (M4 part 4a, SPEC §7.5) -------------------------------------------
@@ -1279,6 +1283,79 @@ fn a_tagged_lan_and_a_second_lan_are_counted_and_capped(lab: &mut Lab) -> anyhow
     let pulls = (pull_of(&guest)?, pull_of(trusted)?);
     held("the guest's pull", &pulls.0.finish()?, CAPS_MBIT.0)?;
     held("the trusted host's pull", &pulls.1.finish()?, CAPS_MBIT.0)?;
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// [`lab_verb`], for a test that has the LAN host move something: `pull <mbit> <secs>` begins
+/// a paced pull from the ISP side's end ([`traffic::serve`], which the scenario has started)
+/// and answers at once. The transfer is kept in `pulls` and runs on while the test watches.
+fn traffic_verb(
+    lab: &Lab,
+    qmp: &mut Qmp,
+    pulls: &mut Vec<traffic::Flow>,
+    verb: &str,
+) -> anyhow::Result<()> {
+    let words: Vec<&str> = verb.split_whitespace().collect();
+    match words.as_slice() {
+        ["pull", mbit, secs] => {
+            let (mbit, secs) = (mbit.parse()?, secs.parse()?);
+            ensure!(
+                (1..=100).contains(&mbit) && (1..=120).contains(&secs),
+                "a pull is 1 to 100 Mbit/s for 1 to 120 s"
+            );
+            pulls.push(traffic::pull(&lab.lan0, ISP_TRAFFIC.parse()?, mbit, secs)?);
+            Ok(())
+        }
+        _ => lab_verb(lab, qmp, verb),
+    }
+}
+
+/// `@openfeo/client`'s traffic calls (SPEC §7.5, §8.3; M4 part 4a), run by Node inside the
+/// LAN namespace against the booted router (`web/client/itest/traffic.test.ts`): the line
+/// given its speed by an apply and a confirm, this machine seen pulling on the topic
+/// `traffic` at the pace the lab offers, held to a quarter of the line through the client and
+/// seen at the cap, and let go. What the router made of it is read on the console. Skipped as
+/// the other client scenarios are.
+fn the_javascript_client_reads_traffic_and_throttles_from_the_lan(
+    lab: &mut Lab,
+) -> anyhow::Result<()> {
+    web::node_ready()?;
+    boot(lab, "")?;
+    let _isp = traffic::serve(&lab.isp0, TRAFFIC_PORT)?;
+    let ctl = web::LabCtl::new(&lab.run_dir)?;
+    let mut qmp = lab.qmp()?;
+    let mut pulls = Vec::new();
+    let mut vitest = web::tool(&lab.lan0, "vitest")?;
+    vitest
+        .args([
+            "run",
+            "--config",
+            "client/itest/vitest.config.ts",
+            "traffic.test",
+        ])
+        .env("OPENFEO_ROUTER", "https://192.168.1.1")
+        .env("OPENFEO_PASSWORD", PASSWORD)
+        .env("OPENFEO_LAB_CTL", ctl.dir())
+        .env("NODE_TLS_REJECT_UNAUTHORIZED", "0");
+    ctl.serve_while(
+        vitest,
+        &lab.run_dir.join("client-traffic-itest.log"),
+        Duration::from_secs(300),
+        |verb| traffic_verb(lab, &mut qmp, &mut pulls, verb),
+    )?;
+    ensure!(pulls.len() == 1, "the test asked for {} pulls", pulls.len());
+    let mac = traffic::mac_of(&lab.lan0, "lan0")?;
+    let console = lab.console()?;
+    for line in [
+        format!(r"openfeo: traffic: throttle of {mac} to 25% for 60 s asked from 192\.168\.1\.2$"),
+        format!(r"openfeo: traffic: lift of {mac} asked from 192\.168\.1\.2$"),
+    ] {
+        ensure!(
+            console.count(&re(&line)) >= 1,
+            "{line} is not on the console"
+        );
+    }
     no_task_failed(lab)?;
     password_never_logged(lab)
 }

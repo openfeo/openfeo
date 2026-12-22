@@ -20,7 +20,7 @@ import {
   type ServerMsg,
 } from './gen/openfeo/v1/api_pb.js'
 import type { Event } from './gen/openfeo/v1/events_pb.js'
-import type { Counters, Leases, State } from './gen/openfeo/v1/state_pb.js'
+import type { Counters, Leases, State, Traffic } from './gen/openfeo/v1/state_pb.js'
 import type { Timers, WebSocketLike } from './options.js'
 import type { TokenStore } from './token-store.js'
 
@@ -28,7 +28,7 @@ import type { TokenStore } from './token-store.js'
 export type Connection = 'idle' | 'connecting' | 'open' | 'reconnecting'
 /** Why a session ended: this client logged out, the router no longer knew it, or it was ended from elsewhere. */
 export type SessionEnd = 'logout' | 'lapsed' | 'revoked'
-export type Topic = 'state' | 'leases' | 'counters' | 'events' | 'logs'
+export type Topic = 'state' | 'leases' | 'counters' | 'events' | 'logs' | 'traffic'
 
 export interface Subscription {
   /** Stop listening. The topic is unsubscribed when its last listener closes. */
@@ -115,6 +115,7 @@ export class Link {
   readonly #state = new Set<(state: State) => void>()
   readonly #leases = new Set<(leases: Leases) => void>()
   readonly #counters = new Set<(counters: Counters) => void>()
+  readonly #traffic = new Set<(traffic: Traffic) => void>()
   readonly #events = new Set<EventListener>()
   readonly #logs = new Set<LogListener>()
   #backlog = 0
@@ -192,6 +193,10 @@ export class Link {
 
   subscribeCounters(listener: (counters: Counters) => void): Subscription {
     return this.#listen('counters', this.#counters, listener)
+  }
+
+  subscribeTraffic(listener: (traffic: Traffic) => void): Subscription {
+    return this.#listen('traffic', this.#traffic, listener)
   }
 
   /** `backlog` is asked for when this listener is the topic's first. */
@@ -273,6 +278,9 @@ export class Link {
     }
     if (this.#logs.size > 0) {
       topics.push('logs')
+    }
+    if (this.#traffic.size > 0) {
+      topics.push('traffic')
     }
     return topics
   }
@@ -420,6 +428,8 @@ export class Link {
         deliver(this.#leases, pushed.value)
       } else if (pushed.case === 'counters') {
         deliver(this.#counters, pushed.value)
+      } else if (pushed.case === 'traffic') {
+        deliver(this.#traffic, pushed.value)
       }
     } else if (body.case === 'event') {
       deliver(
@@ -548,6 +558,7 @@ export class Link {
   #forget(): void {
     this.#state.clear()
     this.#counters.clear()
+    this.#traffic.clear()
     this.#events.clear()
     this.#eventsBefore = false
     this.#logs.clear()

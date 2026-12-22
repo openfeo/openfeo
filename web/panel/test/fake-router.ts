@@ -32,19 +32,21 @@ import {
   type SessionEnd,
   type State,
   type Subscription,
+  type Traffic,
   type Validation,
 } from '@openfeo/client'
 
 import type { PanelRouter } from '../src/session'
 
-type Pushed = State | Leases | Counters | Event | LogBatch
+type Pushed = State | Leases | Counters | Event | LogBatch | Traffic
 type Listener =
   | ((state: State) => void)
   | ((leases: Leases) => void)
   | ((counters: Counters) => void)
   | ((event: Event) => void)
   | ((batch: LogBatch) => void)
-type Topic = 'state' | 'leases' | 'counters' | 'events' | 'logs'
+  | ((traffic: Traffic) => void)
+type Topic = 'state' | 'leases' | 'counters' | 'events' | 'logs' | 'traffic'
 /** What a call for the log may ask. */
 export interface LogsAsk {
   level?: LogLevel
@@ -286,6 +288,7 @@ export class FakeRouter implements PanelRouter {
   subscribe(topic: 'counters', onPush: (counters: Counters) => void): Subscription
   subscribe(topic: 'events', onPush: (event: Event) => void, options?: { backlog?: number; onLost?: () => void }): Subscription
   subscribe(topic: 'logs', onPush: (batch: LogBatch) => void, options?: { onLost?: () => void }): Subscription
+  subscribe(topic: 'traffic', onPush: (traffic: Traffic) => void): Subscription
   subscribe(topic: Topic, onPush: Listener, options: { backlog?: number; onLost?: () => void } = {}): Subscription {
     // As the client does: with no session there is nothing to subscribe on, and it says so at once.
     if (!this.authenticated) {
@@ -322,6 +325,7 @@ export class FakeRouter implements PanelRouter {
   push(topic: 'counters', value: Counters): void
   push(topic: 'events', value: Event): void
   push(topic: 'logs', value: LogBatch): void
+  push(topic: 'traffic', value: Traffic): void
   push(topic: Topic, value: Pushed): void {
     for (const entry of this.open(topic)) {
       ;(entry.onPush as (value: Pushed) => void)(value)
