@@ -67,15 +67,14 @@ pub struct DesiredTraffic {
 /// interface is a WAN. A hold calls for a cap while the line's config gives both its speeds.
 #[must_use]
 pub fn traffic(world: &World, firewall: &DesiredNft) -> DesiredTraffic {
-    let caps = line_speeds(world)
-        .map(|speeds| {
-            world
-                .holds
-                .iter()
-                .map(|(mac, hold)| (*mac, cap_of(hold.percent, speeds)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let caps = match line_speeds(world) {
+        Some(speeds) => world
+            .holds
+            .iter()
+            .map(|(mac, hold)| (*mac, cap_of(hold.percent, speeds)))
+            .collect(),
+        None => BTreeMap::new(),
+    };
     DesiredTraffic {
         tables: sized_tables(&firewall.wan_if, &firewall.lan_if, DEVICES),
         caps,
