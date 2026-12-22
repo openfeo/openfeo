@@ -87,10 +87,9 @@ test('a device is seen pulling, held to a quarter of the line, and let go', asyn
   expect(throttle.endsUptimeMs).toBeDefined()
   const held = (await router.state()).throttles
   expect(held.map((each) => [each.mac, each.percent, each.downBps, each.upBps])).toEqual([[mac, 25, 10_000_000n, 2_000_000n]])
-  // The bucket's burst passes first; the rate is at the cap within a few seconds, and the
-  // device is still pulling.
-  const capped = await downloadRate('the rate under 12.5 Mbit/s', 10_000, mac, (rate) => rate < 12_500_000)
-  expect(capped).toBeGreaterThan(5_000_000)
+  // The bucket's burst passes first, and the second in which the cap first bites may be one
+  // the sender falls back in. A second at the cap, held and still pulling, comes within a few.
+  await downloadRate('a second at the cap, over 5 and under 12.5 Mbit/s', 10_000, mac, (rate) => rate > 5_000_000 && rate < 12_500_000)
 
   await router.liftThrottle(mac)
   expect((await router.state()).throttles).toEqual([])

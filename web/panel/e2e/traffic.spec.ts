@@ -155,9 +155,17 @@ test('who is using the line', async ({ page, baseURL }) => {
   await expect(row(page)).toHaveClass(/ofo-table__row--held/)
   await expect(tile(page, 'Throttled').locator('.ofo-stat__value')).toHaveText('1')
   await expect(tile(page, 'Throttled').locator('.ofo-stat__foot')).toHaveText('1 temporary')
-  await expect.poll(() => down(page), { timeout: 15_000 }).toBeLessThan(12.5)
-  // Still pulling, at what it is held to.
-  expect(await down(page)).toBeGreaterThan(2)
+  // The bucket's burst passes first, and the second in which the cap first bites may be one
+  // the sender falls back in. A second at the cap, held and still pulling, comes within a few.
+  await expect
+    .poll(
+      async () => {
+        const now = await down(page)
+        return now > 2 && now < 12.5
+      },
+      { timeout: 15_000 },
+    )
+    .toBe(true)
   expect(await page.evaluate(() => (window as unknown as { openfeoMark?: number }).openfeoMark)).toBe(1)
   await expect(row(page).locator('.traffic__refused')).toHaveCount(0)
   await shots(page, 'traffic-held')
