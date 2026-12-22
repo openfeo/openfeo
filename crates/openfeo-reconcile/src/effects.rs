@@ -341,6 +341,23 @@ mod tests {
         assert_eq!(effects(&fixed(), &new), Vec::new());
     }
 
+    /// What the line carries is read by the traffic tables and the panel; no task is built on it.
+    #[test]
+    fn a_line_speed_change_restarts_nothing() {
+        let mut new = fixed();
+        new.wans[0].shaping = Some(openfeo_config::Shaping {
+            download_kbit: Some(900_000),
+            upload_kbit: Some(110_000),
+        });
+        assert_eq!(effects(&fixed(), &new), Vec::new());
+        let mut faster = new.clone();
+        faster.wans[0].shaping = Some(openfeo_config::Shaping {
+            download_kbit: Some(1_000_000),
+            upload_kbit: None,
+        });
+        assert_eq!(effects(&new, &faster), Vec::new());
+    }
+
     #[test]
     fn a_static_wan_that_becomes_dhcp_reconnects_once() {
         let mut new = fixed();

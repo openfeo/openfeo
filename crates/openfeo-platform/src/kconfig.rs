@@ -212,7 +212,9 @@ CONFIG_PANIC_TIMEOUT=10
         let wanted = parse_fragment(REQUIRED_FRAGMENT);
         for option in ["CONFIG_NETFILTER_EGRESS", "CONFIG_NF_TABLES_NETDEV"] {
             assert!(
-                wanted.iter().any(|want| format!("{want:?}").contains(option)),
+                wanted
+                    .iter()
+                    .any(|want| format!("{want:?}").contains(option)),
                 "{option} is not asked for"
             );
             assert!(REQUIRED_FRAGMENT.contains(&format!("{option}=y")));

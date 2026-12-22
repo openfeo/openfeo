@@ -222,6 +222,7 @@ mod tests {
             priority: 10,
             kind: Some(crate::wan::Kind::Pppoe(crate::PppoeWan::default())),
             ipv6: None,
+            shaping: None,
         };
         assert!(super::is_pppoe(&wan));
         wan.kind = Some(crate::wan::Kind::Dhcp(crate::DhcpWan::default()));
