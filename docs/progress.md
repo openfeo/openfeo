@@ -12,7 +12,7 @@ appends its entry here in the same PR (`CLAUDE.md`, Process).
 | M1 IPv4 router | done, 2026-10-31 | #1, #2, #3, #4, #6, #7; follow-up #8 |
 | M2 IPv6 | done, 2026-11-07 | #10, #22, #36; follow-up #20 |
 | M3 PPPoE | done, 2026-11-09 | #46, #47; follow-ups #58, #59, #67 |
-| M4 API and panel | parts 1, 2 and 3 of 5, 2026-11-28 | #68, #81, #101, #103, #128, #132, #135; follow-ups #124, #129, #134 |
+| M4 API and panel | parts 1, 2 and 3 of 5 and the first slice of part 4, 2026-12-22 | #68, #81, #101, #103, #128, #132, #135, #149; follow-ups #124, #129, #134, #147 |
 | M5 to M7 | not started | |
 
 ## M0 Harness and skeleton
@@ -424,6 +424,48 @@ now reads and downloads. An error says where a file broke and not what the line 
 test of the log that failed one run in fifty was mended on the way: it listened for a line whose
 call site another test's thread could reach first, which `tracing` then leaves off. Part 4
 (diagnostics: the other dumps, ping, traceroute, capture, the support bundle) follows.
+
+**2026-12-22, [#149](https://github.com/openfeo/openfeo/pull/149), M4 part 4a: who is using the
+line.** Part 4 is three slices, and this is the first: what each device is moving through the
+internet line, and a click that holds one to a share of it. Port health and the toolbox of §8.3
+follow. It is new to the spec, which gains it here (§7.5, §7.8, §8.3, §8.4). The kernel does the
+work in two nftables tables of the router's own beside the firewall's (ADR-0028): they count by
+the LAN's bridge and the device's hardware address, each way, IPv4 and IPv6 together, and hold a
+throttled device to a rate with a named limit reached through a map; downloads are met on the
+bridge's way out, for which the kernel gains `NETFILTER_EGRESS` and `NF_TABLES_NETDEV`. Traffic
+between devices at home and the router's own, the panel's included, is neither counted nor
+capped. What the line carries is config (`[wans.shaping]`, since the router cannot read it off
+the line), and one WAN is the line a share is of. A throttle is state and not config
+(`/state/throttles.toml`): a share from 1 to 99 percent, for some seconds or until lifted, its
+end kept on the boot clock so that a stepped wall clock moves none, and after a restart never
+more than it was given. `TrafficService` has `GetTraffic`, `ThrottleDevice` and `LiftThrottle`,
+there is a topic `traffic` pushed each second, and the state names the throttles, whether each
+is in force, and the line. `@openfeo/client` has the calls and a rate over the time that really
+passed between two reads; `@openfeo/ui` has `OfoMeter`, rules across a chart and a small
+segmented control. The panel gains Traffic, between Leases and Firewall: the devices heaviest
+first, each with its rates and a bar for its share of the line, four shares to press (10, 25, 50
+and 75 percent), a choice above the table of temporary, for some hours, or permanent, and rows
+that keep their places while a pointer is over them. The dashboard says how full the line is,
+draws its speeds across the chart and lists the busiest devices, and the WAN page has the line's
+speed, typed in Mbit/s. Proven by 1472 unit tests on the Rust side and 754 on the web side, and
+by 239 harness scenarios in all, twenty-one of them new: eight in the sandboxed `nft` suite hold
+the tables to a real kernel, and thirteen are `m4`'s (62 in all), eleven asking from the LAN (a
+device counted through the WAN and one at home not, a throttle holding both ways within 15% of
+its cap, one that ends by itself, one that outlives a restart, IPv4 and IPv6 under one cap,
+PPPoE, a tagged LAN and a second LAN), the client's own run under Node, and Playwright's
+Chromium with the LAN host as the device, held to a quarter of the line from its own row with
+the page still answering. The lab's transfers are paced, so that no scenario needs speed; what
+the rules cost was measured once by hand, flat out in the VM, and nothing was seen: 22 to
+26 Gbit/s down and about 23 up with the tables and without their chains alike, which is some
+50,000 joined packets a second and says nothing yet of a small box. The kernel was found to take a
+chain that names a device not yet there only from Linux 6.16 (ADR-0028). The whole-branch
+review found the path of a refused batch wrong, fixed in the same pull request: a refusal put
+the whole apply loop to sleep, for up to thirty seconds at a time, and was then retried exactly
+as it was for ever. It now waits on a clock of its own that nothing else waits for, and the
+applier forgets what it thought the kernel held, so that its next pass makes the tables anew; a
+sandbox scenario takes the tables from under the applier and failed before the fix. The review
+also found that a device the router forgot while the rows were held moved every row beneath it
+up by one under the pointer; its row now keeps its place until the order is let go.
 
 ## Follow-ups
 
