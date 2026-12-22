@@ -41,8 +41,8 @@ pub mod state {
     pub use crate::generated::{
         AddressOrigin, AddressState, ConfigEffect, ConfigEffectKind, ConfigProblem,
         ConfigViolation, Counters, DnsResolver, DnsState, LanState, Lease, Leases, LinkCounters,
-        LinkHistory, PendingConfig, PortState, PortUse, PortUseKind, State, SystemState, WanKind,
-        WanPhase, WanState,
+        LinkHistory, PendingConfig, PortState, PortUse, PortUseKind, State, SystemState, Throttle,
+        ThrottleIdle, WanKind, WanPhase, WanState,
     };
 }
 

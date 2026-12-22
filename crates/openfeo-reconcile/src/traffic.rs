@@ -380,7 +380,7 @@ fn egress_chain(lan_if: &BTreeSet<String>) -> Vec<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use openfeo_config::{Config, Shaping};
@@ -391,14 +391,14 @@ mod tests {
     use crate::fixtures::{VM_PPPOE, VM_VLANS, pppoe_world, static_world, vlans_world};
     use crate::nft::nft;
 
-    const DEVICE: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0xc1]);
+    pub(crate) const DEVICE: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0xc1]);
 
     fn config(world: &mut World) -> &mut Config {
         Arc::make_mut(&mut world.config)
     }
 
     /// `world` with its first WAN's line said to carry `down` and `up`.
-    fn with_speeds(mut world: World, down: Option<u32>, up: Option<u32>) -> World {
+    pub(crate) fn with_speeds(mut world: World, down: Option<u32>, up: Option<u32>) -> World {
         config(&mut world).wans[0].shaping = Some(Shaping {
             download_kbit: down,
             upload_kbit: up,
@@ -406,7 +406,7 @@ mod tests {
         world
     }
 
-    fn held(mut world: World, percent: u8) -> World {
+    pub(crate) fn held(mut world: World, percent: u8) -> World {
         world.holds = Arc::new(BTreeMap::from([(
             DEVICE,
             HoldFact {
@@ -417,7 +417,7 @@ mod tests {
         world
     }
 
-    fn default_through(world: &mut World, v6: bool, ifname: &str) {
+    pub(crate) fn default_through(world: &mut World, v6: bool, ifname: &str) {
         let mut routes = (*world.routes).clone();
         routes.insert(KernelRoute {
             v6,
@@ -428,7 +428,7 @@ mod tests {
     }
 
     /// The static world with a second WAN, `wan1` on `p1`, of a higher priority number.
-    fn two_wans() -> World {
+    pub(crate) fn two_wans() -> World {
         let mut world = static_world();
         let mut second = world.config.wans[0].clone();
         second.name = "wan1".to_owned();
