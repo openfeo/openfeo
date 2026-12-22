@@ -279,6 +279,10 @@ const SCENARIOS: &[Scenario] = &[
         name: "the_javascript_client_reads_traffic_and_throttles_from_the_lan",
         run: the_javascript_client_reads_traffic_and_throttles_from_the_lan,
     },
+    Scenario {
+        name: "the_panel_shows_who_is_using_the_line_in_a_browser",
+        run: the_panel_shows_who_is_using_the_line_in_a_browser,
+    },
 ];
 
 // --- who is using the line (M4 part 4a, SPEC §7.5) -------------------------------------------
@@ -1354,6 +1358,72 @@ fn the_javascript_client_reads_traffic_and_throttles_from_the_lan(
         ensure!(
             console.count(&re(&line)) >= 1,
             "{line} is not on the console"
+        );
+    }
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// Who is using the line, in a browser (SPEC §7.5, §7.8, §8.4; M4 part 4a): Chromium inside the
+/// LAN namespace opens the panel at the booted router (`web/panel/e2e/traffic.spec.ts`). The
+/// LAN host is the device: it takes a lease under a name, is on the Traffic page with nothing
+/// to hold it to until the line is given its speed on the WAN page (applied and confirmed in
+/// the window the router was booted with), then pulls from the ISP side, is held to a quarter
+/// of the line from its row and seen at the cap with the page still answering, is found on
+/// the dashboard, and is let go. What the router made of it is read on the console. The new
+/// screens' screenshots join the others. Skipped as the other browser scenarios are.
+fn the_panel_shows_who_is_using_the_line_in_a_browser(lab: &mut Lab) -> anyhow::Result<()> {
+    const WINDOW: u32 = 40;
+    web::ready()?;
+    boot(lab, &format!("openfeo.confirm_secs={WINDOW}"))?;
+    let _isp = traffic::serve(&lab.isp0, TRAFFIC_PORT)?;
+    let shots = std::env::var_os("OPENFEO_SHOTS")
+        .map_or_else(|| lab.run_dir.join("panel-shots"), std::path::PathBuf::from);
+    web::settle(&lab.lan0, "lan0")?;
+    let ctl = web::LabCtl::new(&lab.run_dir)?;
+    let mut qmp = lab.qmp()?;
+    let mut pulls = Vec::new();
+    let mut playwright = web::tool(&lab.lan0, "playwright")?;
+    playwright
+        .args([
+            "test",
+            "--config",
+            "panel/playwright.config.ts",
+            "traffic.spec",
+        ])
+        .env("OPENFEO_PANEL_URL", format!("https://{HOST}"))
+        .env("OPENFEO_PANEL_RESOLVE", format!("{HOST} 192.168.1.1"))
+        .env("OPENFEO_E2E_OUT", lab.run_dir.join("e2e-traffic"))
+        .env("OPENFEO_SHOTS", &shots)
+        .env("OPENFEO_PASSWORD", PASSWORD)
+        .env("OPENFEO_LAB_CTL", ctl.dir());
+    ctl.serve_while(
+        playwright,
+        &lab.run_dir.join("playwright-traffic.log"),
+        Duration::from_secs(360),
+        |verb| traffic_verb(lab, &mut qmp, &mut pulls, verb),
+    )?;
+    // A little to be seen by, then the transfer that is held and let go.
+    ensure!(pulls.len() == 2, "the test asked for {} pulls", pulls.len());
+    let mac = traffic::mac_of(&lab.lan0, "lan0")?;
+    let console = lab.console()?;
+    for (line, times) in [
+        (r"openfeo: config: confirmed".to_owned(), 1),
+        (
+            format!(
+                r"openfeo: traffic: throttle of {mac} to 25% for 7200 s asked from 192\.168\.1\.2$"
+            ),
+            1,
+        ),
+        (
+            format!(r"openfeo: traffic: lift of {mac} asked from 192\.168\.1\.2$"),
+            1,
+        ),
+    ] {
+        let found = console.count(&re(&line));
+        ensure!(
+            found == times,
+            "{line} is on the console {found} times, not {times}"
         );
     }
     no_task_failed(lab)?;

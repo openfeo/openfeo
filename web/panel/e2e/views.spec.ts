@@ -29,7 +29,7 @@ test('the routes, the ports and the log', async ({ page, baseURL }) => {
   await page.getByLabel('Repeat password').fill(PASSWORD)
   await page.getByRole('button', { name: 'Set password' }).click()
   await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible()
-  await expect(page.locator('.ofo-nav__item .ofo-nav__label')).toHaveText(['Dashboard', 'WAN', 'LAN & DHCP', 'Leases', 'Firewall', 'DNS', 'Routes', 'Ports', 'Logs', 'System'])
+  await expect(page.locator('.ofo-nav__item .ofo-nav__label')).toHaveText(['Dashboard', 'WAN', 'LAN & DHCP', 'Leases', 'Traffic', 'Firewall', 'DNS', 'Routes', 'Ports', 'Logs', 'System'])
   const nav = page.getByRole('navigation', { name: 'Pages' })
 
   // 1. Routes. The default route is the WAN's, by the ISP's gateway; the LAN's subnet is on

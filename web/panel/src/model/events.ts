@@ -7,7 +7,7 @@
 
 import type { Event } from '@openfeo/client'
 
-import { clock, duration } from './format'
+import { clock, duration, durationWords } from './format'
 
 /** A piece of a sentence; `mono` marks what a machine produced (a name, an address). */
 export interface Part {
@@ -54,6 +54,38 @@ function configEvent(topic: string, field: (key: string) => string): Part[] | nu
   }
 }
 
+/**
+ * A device held to a share of the line, and let go (SPEC §7.5). The router names the device by
+ * its hardware address, as it knows it; who asked is in the log. A share, a length or a reason
+ * this code does not know is not guessed at.
+ */
+function trafficEvent(topic: string, field: (key: string) => string): Part[] | null {
+  const mac = field('mac')
+  if (mac === '') {
+    return null
+  }
+  switch (topic) {
+    case 'traffic.throttled': {
+      if (!/^\d{1,2}$/.test(field('percent')) || !/^\d{1,9}$/.test(field('secs'))) {
+        return null
+      }
+      const secs = Number(field('secs'))
+      return [machine(mac), said(` was throttled to ${Number(field('percent'))}% of the line ${secs === 0 ? 'until it is lifted' : `for ${durationWords(secs)}`}.`)]
+    }
+    case 'traffic.lifted':
+      switch (field('why')) {
+        case 'asked':
+          return [said('The throttle of '), machine(mac), said(' was lifted.')]
+        case 'ran out':
+          return [said('The throttle of '), machine(mac), said(' ran out.')]
+        default:
+          return null
+      }
+    default:
+      return null
+  }
+}
+
 function known(topic: string, fields: Record<string, string>): Part[] | null {
   const [family, name = '', ...rest] = topic.split('.')
   const what = rest.join('.')
@@ -70,6 +102,9 @@ function known(topic: string, fields: Record<string, string>): Part[] | null {
   }
   if (family === 'config') {
     return configEvent(topic, field)
+  }
+  if (family === 'traffic') {
+    return trafficEvent(topic, field)
   }
   if (name === '') {
     return null

@@ -225,8 +225,13 @@ body {
   gap: var(--space-2);
 }
 
+/* What is said under a row's shares takes the width its column has and gives it none: a line
+   that grows (two hours left become one hour fifty-nine minutes) wraps there, and does not
+   widen the column and move the shares from under the pointer that pressed one. */
 .traffic__held,
 .traffic__refused {
+  width: 0;
+  min-width: 100%;
   margin-top: var(--space-1);
   font-size: 12px;
   line-height: 18px;
