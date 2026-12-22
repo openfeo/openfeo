@@ -12,22 +12,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use openfeo_api::telemetry::{CounterSource, TrafficSource};
-use openfeo_api::{ApiDeps, Limits, Listen, ThrottleRefusal, Throttled, Throttler};
+use openfeo_api::{ApiDeps, Limits, Listen};
 use openfeo_config::admin::ConfigState;
-use openfeo_config::state::{Counters, LinkCounters, Traffic};
+use openfeo_config::state::{Counters, LinkCounters};
 use openfeo_netlink::{Cache, LinkStats, Netlink};
 use openfeo_platform::sysctl;
 use openfeo_runtime::clock::boot_ms;
 use openfeo_runtime::log::Ring;
 use openfeo_runtime::world::WorldRx;
 use openfeo_runtime::{Publisher, Supervisor};
-use openfeo_world::MacAddr;
 use openfeo_world::health::HealthView;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::holds::Holds;
 use crate::router::CONFIG_PATH;
 use crate::routes::RouterRoutes;
+use crate::traffic::RouterTraffic;
 use crate::version::build_epoch;
 
 /// Where the listener's certificate and key are kept (SPEC §9).
@@ -155,28 +156,6 @@ impl CounterSource for RouterCounters {
     }
 }
 
-/// No read of the per-device counters, until the router's reader is given to the API.
-struct NoTraffic;
-
-impl TrafficSource for NoTraffic {
-    fn read(&self) -> Pin<Box<dyn Future<Output = Option<Traffic>> + Send + '_>> {
-        Box::pin(async { None })
-    }
-}
-
-/// Nobody to ask a throttle of, until the router's task is given to the API.
-struct NoThrottler;
-
-impl Throttler for NoThrottler {
-    fn throttle(&self, _mac: MacAddr, _percent: u8, _secs: u32) -> Throttled<'_> {
-        Box::pin(async { Err(ThrottleRefusal::Unavailable) })
-    }
-
-    fn lift(&self, _mac: MacAddr) -> Throttled<'_> {
-        Box::pin(async { Err(ThrottleRefusal::Unavailable) })
-    }
-}
-
 /// What the API is told once, at boot.
 #[derive(Debug, Clone)]
 pub struct Boot {
@@ -194,6 +173,8 @@ pub struct Boot {
     pub log: Arc<Ring>,
     /// The netlink monitor's view of the kernel, for `DiagnosticsService.DumpRoutes`.
     pub cache: watch::Receiver<Arc<Cache>>,
+    /// The task that keeps the throttles, for `TrafficService`.
+    pub holds: Holds,
 }
 
 /// Run the API as a supervised task: restarted if it dies, named by health if it will not
@@ -209,9 +190,12 @@ pub fn spawn(
 ) {
     let (publisher, world, health) = (publisher.clone(), world.clone(), health.clone());
     let counters: Arc<dyn CounterSource> = Arc::new(RouterCounters::new(nl.clone()));
+    // One reader for as long as the router runs, as the counters are: its totals are what it
+    // has added up since it started, and an API that is started again goes on from them.
+    let traffic: Arc<dyn TrafficSource> = Arc::new(RouterTraffic::new(world.clone()));
     supervisor.spawn("api", move || {
         let (publisher, world, health) = (publisher.clone(), world.clone(), health.clone());
-        let counters = counters.clone();
+        let (counters, traffic) = (counters.clone(), traffic.clone());
         let restarts = restarts.clone();
         let Boot {
             config_state,
@@ -220,6 +204,7 @@ pub fn spawn(
             confirm_secs,
             log,
             cache,
+            holds,
         } = boot.clone();
         let routes = Arc::new(RouterRoutes::new(cache, world.clone()));
         async move {
@@ -244,8 +229,8 @@ pub fn spawn(
                 restarter: Arc::new(restarts.clone()),
                 log,
                 routes,
-                traffic: Arc::new(NoTraffic),
-                throttler: Arc::new(NoThrottler),
+                traffic,
+                throttler: Arc::new(holds),
             })
             .await
         }

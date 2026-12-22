@@ -182,9 +182,6 @@ async fn main_async(mode: Mode, cmdline: &Cmdline, version: &str) -> anyhow::Res
     crate::ra::spawn(&supervisor, &publisher, &world_rx);
     crate::dhcp6_server::spawn(&supervisor, &publisher, &world_rx);
     crate::time::spawn(&supervisor, &publisher, &world_rx);
-    // Before the apply task, so that its first pass has the throttles kept from before the
-    // restart (SPEC §7.5). The API asks through the handle once it serves `TrafficService`.
-    let _holds = holds::spawn(&supervisor, &publisher, &world_rx, HOLDS_PATH.into());
     crate::api::spawn(
         &supervisor,
         &publisher,
@@ -198,6 +195,9 @@ async fn main_async(mode: Mode, cmdline: &Cmdline, version: &str) -> anyhow::Res
             confirm_secs: crate::confirm_secs::from_cmdline(cmdline),
             log,
             cache: cache_rx.clone(),
+            // Started before the apply task, so that its first pass has the throttles kept
+            // from before the restart (SPEC §7.5); the API asks through the handle.
+            holds: holds::spawn(&supervisor, &publisher, &world_rx, HOLDS_PATH.into()),
         },
         restarts,
     );

@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use openfeo_api::{ThrottleRefusal, Throttled, Throttler};
 use openfeo_config::{StoredThrottle, Throttles, file};
 use openfeo_runtime::supervise::TaskError;
 use openfeo_runtime::world::WorldRx;
@@ -312,8 +313,6 @@ impl Holds {
     ///
     /// [`HoldError::Full`] when 256 other devices are held; [`HoldError::Gone`] when the task
     /// that keeps the book is not there to answer.
-    // The API asks from the next part of this slice on.
-    #[allow(dead_code)]
     pub async fn hold(&self, mac: MacAddr, percent: u8, secs: u32) -> Result<(), HoldError> {
         let (answer, answered) = oneshot::channel();
         let ask = Ask::Hold {
@@ -332,7 +331,6 @@ impl Holds {
     /// # Errors
     ///
     /// [`HoldError::Gone`] when the task that keeps the book is not there to answer.
-    #[allow(dead_code)]
     pub async fn lift(&self, mac: MacAddr) -> Result<(), HoldError> {
         let (answer, answered) = oneshot::channel();
         self.asks
@@ -340,6 +338,24 @@ impl Holds {
             .await
             .map_err(|_| HoldError::Gone)?;
         answered.await.map_err(|_| HoldError::Gone)?
+    }
+}
+
+/// The API's way of asking (SPEC §8.3): the same task, and its refusals in the API's words.
+impl Throttler for Holds {
+    fn throttle(&self, mac: MacAddr, percent: u8, secs: u32) -> Throttled<'_> {
+        Box::pin(async move { self.hold(mac, percent, secs).await.map_err(refusal) })
+    }
+
+    fn lift(&self, mac: MacAddr) -> Throttled<'_> {
+        Box::pin(async move { Holds::lift(self, mac).await.map_err(refusal) })
+    }
+}
+
+fn refusal(error: HoldError) -> ThrottleRefusal {
+    match error {
+        HoldError::Full => ThrottleRefusal::Full,
+        HoldError::Gone => ThrottleRefusal::Unavailable,
     }
 }
 
@@ -941,6 +957,53 @@ mod tests {
         // Lifting a device that is not held succeeds, and is nothing that happened.
         rig.holds.lift(B).await.unwrap();
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_api_asks_the_same_task() {
+        let rig = Rig::start();
+        let asked: &dyn Throttler = &rig.holds;
+        asked.throttle(A, 25, 0).await.unwrap();
+        assert_eq!(rig.world_holds()[&A].percent, 25);
+        assert_eq!(
+            rig.file().throttles,
+            [stored("02:00:00:00:00:a1", 25, 0, None)]
+        );
+        asked.lift(A).await.unwrap();
+        assert!(rig.world_holds().is_empty());
+        // One that is not held is let go all the same.
+        asked.lift(B).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_book_and_a_task_that_is_gone_are_said_in_the_apis_words() {
+        let rig = Rig::start();
+        let asked: &dyn Throttler = &rig.holds;
+        for n in 0..256 {
+            asked.throttle(device(n), 10, 0).await.unwrap();
+        }
+        assert_eq!(
+            asked.throttle(device(256), 10, 0).await,
+            Err(ThrottleRefusal::Full)
+        );
+        // Nobody holds the other end: the task is not there to answer.
+        let (asks, _) = mpsc::channel(1);
+        let gone = Holds { asks };
+        assert_eq!(
+            Throttler::throttle(&gone, A, 10, 0).await,
+            Err(ThrottleRefusal::Unavailable)
+        );
+        assert_eq!(
+            Throttler::lift(&gone, A).await,
+            Err(ThrottleRefusal::Unavailable)
+        );
+    }
+
+    /// The API refuses what is longer before it asks; were its limit the greater, the file's
+    /// reader would drop at the next start a throttle the API had taken.
+    #[test]
+    fn the_api_takes_no_longer_a_throttle_than_the_book_keeps() {
+        assert_eq!(openfeo_api::limits::MAX_THROTTLE_SECS, MAX_HOLD_SECS);
     }
 
     #[tokio::test(start_paused = true)]

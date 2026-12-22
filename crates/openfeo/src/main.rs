@@ -28,8 +28,6 @@ mod router;
 mod routes;
 mod state;
 mod time;
-// The API reads through it from the next commit on.
-#[allow(dead_code)]
 mod traffic;
 mod version;
 
