@@ -127,7 +127,7 @@ impl TrafficRetry {
 }
 
 /// Sleep until `due`; for ever when there is none.
-async fn until(due: Option<Instant>) {
+pub(crate) async fn until(due: Option<Instant>) {
     match due {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,

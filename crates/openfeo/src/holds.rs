@@ -12,7 +12,9 @@
 //!
 //! One task owns the book. It takes asks one at a time, and for each change writes the file,
 //! then publishes the facts to the World (where the reconciler turns them into caps), then
-//! answers: a throttle that was answered is one a restart keeps.
+//! answers: a throttle that was answered is one a restart keeps. When the file cannot be
+//! written the throttles are in force all the same, the log says so, and the file is tried
+//! again until it holds what the book does.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,7 +28,11 @@ use openfeo_runtime::world::WorldRx;
 use openfeo_runtime::{Publisher, Supervisor, clock};
 use openfeo_world::{EventDraft, HoldFact, MacAddr};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::time::Instant;
 use tracing::{info, warn};
+
+use crate::api::{Failing, Turn};
+use crate::router::until;
 
 /// Where the throttles are kept (SPEC §5.2).
 pub const HOLDS_PATH: &str = "/state/throttles.toml";
@@ -34,6 +40,11 @@ pub const HOLDS_PATH: &str = "/state/throttles.toml";
 pub const MAX_HOLDS: usize = 256;
 /// The longest a temporary throttle lasts: 720 hours.
 pub const MAX_HOLD_SECS: u32 = 2_592_000;
+
+/// The wait after the first write of the file that failed; each one after is twice the last.
+const FIRST_SAVE_WAIT: Duration = Duration::from_secs(1);
+/// The longest wait between two tries at a file that could not be written.
+const MAX_SAVE_WAIT: Duration = Duration::from_secs(30);
 
 /// One device's hold as the book keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,9 +379,14 @@ struct Keeper {
     asking: bool,
     book: Book,
     lead: u64,
-    /// The file holds what the book does not, and is owed a write. An entry the book dropped
-    /// would otherwise be held again by a start whose clock is behind the one that wrote it.
-    owed: bool,
+    /// When the file is next written, while it does not hold what the book does: at once for an
+    /// entry the book dropped at the start, which would otherwise be held again by a start whose
+    /// clock is behind the one that wrote it, and after a wait for a write that failed.
+    owed: Option<Instant>,
+    /// How long the next write that fails is waited after.
+    wait: Duration,
+    /// Whether the last write failed.
+    failing: Failing,
 }
 
 fn keeper(book: Book, owed: bool, clocks: &Clocks) -> (Holds, Arc<Mutex<Keeper>>) {
@@ -381,7 +397,9 @@ fn keeper(book: Book, owed: bool, clocks: &Clocks) -> (Holds, Arc<Mutex<Keeper>>
         asking: true,
         book,
         lead: lead(boot_ms, unix_now),
-        owed,
+        owed: owed.then(Instant::now),
+        wait: FIRST_SAVE_WAIT,
+        failing: Failing::default(),
     };
     (Holds { asks }, Arc::new(Mutex::new(keeper)))
 }
@@ -431,11 +449,8 @@ async fn run(
 ) -> Result<(), TaskError> {
     // One task at a time keeps the book: a task the supervisor starts again finds it free.
     let mut keeper = keeper.lock().await;
-    if keeper.owed {
-        save(&mut keeper, path, clocks).await;
-    }
     loop {
-        let ends = keeper.book.next_end();
+        let (ends, owed) = (keeper.book.next_end(), keeper.owed);
         tokio::select! {
             ask = keeper.asks.recv(), if keeper.asking => match ask {
                 Some(ask) => answer(&mut keeper, ask, publisher, path, clocks).await,
@@ -451,6 +466,7 @@ async fn run(
                     publisher.emit(lifted(mac, "ran out"));
                 }
             }
+            () = until(owed) => save(&mut keeper, path, clocks).await,
             changed = world.changed() => {
                 changed.map_err(|_| "world publisher gone")?;
                 world.borrow_and_update();
@@ -523,19 +539,49 @@ async fn keep(keeper: &mut Keeper, publisher: &Publisher, path: &Path, clocks: &
 }
 
 /// Write the file by the wall clock as it reads now. A write that fails is said and not
-/// fatal: the throttles hold until the router restarts.
+/// fatal: the throttles are in force without it, and it is owed again after a wait.
 async fn save(keeper: &mut Keeper, path: &Path, clocks: &Clocks) {
     let (boot_ms, unix_now) = clocks.now();
     keeper.lead = lead(boot_ms, unix_now);
-    keeper.owed = false;
     let written = match file::render_throttles(&keeper.book.to_file(boot_ms, unix_now)) {
         Ok(text) => crate::state::write(path, text)
             .await
             .map_err(|err| err.to_string()),
         Err(err) => Err(err.to_string()),
     };
-    if let Err(err) = written {
-        warn!("traffic: throttles not saved to {}: {err}", path.display());
+    if written.is_ok() {
+        keeper.owed = None;
+        keeper.wait = FIRST_SAVE_WAIT;
+    } else {
+        keeper.owed = Some(Instant::now() + keeper.wait);
+        keeper.wait = (keeper.wait * 2).min(MAX_SAVE_WAIT);
+    }
+    match said(&keeper.failing, &written, path) {
+        Some(Said::Failed(line)) => warn!("{line}"),
+        Some(Said::Saved(line)) => info!("{line}"),
+        None => {}
+    }
+}
+
+/// What there is to say in the log of a write.
+#[derive(Debug, PartialEq, Eq)]
+enum Said {
+    Failed(String),
+    Saved(String),
+}
+
+/// The line for a write that failed after one that worked, or worked after one that failed:
+/// a file that cannot be written is tried again for as long as the router is up.
+fn said(failing: &Failing, written: &Result<(), String>, path: &Path) -> Option<Said> {
+    let path = path.display();
+    match (failing.turned(written.is_err())?, written) {
+        (Turn::Began, Err(err)) => Some(Said::Failed(format!(
+            "traffic: throttles not saved to {path}, trying until this log says they are: {err}"
+        ))),
+        (Turn::Ended, _) => Some(Said::Saved(format!(
+            "traffic: throttles saved to {path} again"
+        ))),
+        (Turn::Began, Ok(())) => None,
     }
 }
 
@@ -850,7 +896,7 @@ mod tests {
     /// The task on clocks a test moves: the boot clock is tokio's (paused, so it moves when the
     /// test sleeps) and the wall clock is that plus a lead the test can step.
     struct Rig {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         path: PathBuf,
         publisher: Arc<Publisher>,
         holds: Holds,
@@ -865,8 +911,9 @@ mod tests {
         /// As the router starts: from the file, when there is one.
         fn start_from(file: Option<&Throttles>) -> Rig {
             let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("throttles.toml");
+            let path = dir.path().join("state").join("throttles.toml");
             if let Some(file) = file {
+                std::fs::create_dir(dir.path().join("state")).unwrap();
                 std::fs::write(&path, file::render_throttles(file).unwrap()).unwrap();
             }
             let (publisher, world) =
@@ -888,7 +935,7 @@ mod tests {
                 async move { run(&keeper, &publisher, world, &path, &clocks).await }
             });
             Rig {
-                _dir: dir,
+                dir,
                 path,
                 publisher,
                 holds,
@@ -898,6 +945,20 @@ mod tests {
 
         fn file(&self) -> Throttles {
             file::parse_throttles(&std::fs::read_to_string(&self.path).unwrap()).unwrap()
+        }
+
+        /// `/state` stops taking writes, for whoever runs the test: a file stands in its place.
+        fn break_state(&self) {
+            let state = self.dir.path().join("state");
+            std::fs::rename(&state, self.dir.path().join("aside")).unwrap();
+            std::fs::write(&state, "").unwrap();
+        }
+
+        /// And takes them again, with what it held before.
+        fn mend_state(&self) {
+            let state = self.dir.path().join("state");
+            std::fs::remove_file(&state).unwrap();
+            std::fs::rename(self.dir.path().join("aside"), &state).unwrap();
         }
 
         fn world_holds(&self) -> BTreeMap<MacAddr, HoldFact> {
@@ -1120,6 +1181,64 @@ mod tests {
         .await;
         // The end itself, on the clock that does not jump, is where it was.
         assert_eq!(rig.world_holds()[&A].ends_boot_ms, Some(10_000 + 3_600_000));
+    }
+
+    /// A lift whose write failed would come back at the next restart, and a throttle until
+    /// lifted would be lost: the file is written again until it holds what the book does.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_failed_is_tried_until_the_file_holds_what_the_book_does() {
+        let rig = Rig::start();
+        rig.holds.hold(A, 25, 0).await.unwrap();
+        rig.break_state();
+        // What was asked is in force all the same, and the ask is answered.
+        rig.holds.lift(A).await.unwrap();
+        rig.holds.hold(B, 50, 0).await.unwrap();
+        assert_eq!(rig.world_holds().keys().collect::<Vec<_>>(), [&B]);
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        rig.mend_state();
+        assert_eq!(
+            rig.file().throttles[0].mac,
+            "02:00:00:00:00:a1",
+            "as it was"
+        );
+        tokio::time::sleep(MAX_SAVE_WAIT + Duration::from_secs(1)).await;
+        assert_eq!(
+            rig.file().throttles,
+            [stored("02:00:00:00:00:b1", 50, 0, None)]
+        );
+        // Written, it is left alone.
+        let modified = std::fs::metadata(&rig.path).unwrap().modified().unwrap();
+        tokio::time::sleep(MAX_SAVE_WAIT * 3).await;
+        assert_eq!(
+            std::fs::metadata(&rig.path).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+
+    /// A `/state` that takes no writes is said when that begins and when it ends, not at every
+    /// try: half a minute apart, for as long as the router is up, they would fill the log.
+    #[test]
+    fn a_file_that_cannot_be_written_is_said_once_and_so_is_its_end() {
+        let failing = Failing::default();
+        let refused = || Err::<(), _>("No space left on device".to_owned());
+        let path = Path::new(HOLDS_PATH);
+        assert_eq!(said(&failing, &Ok(()), path), None);
+        assert_eq!(
+            said(&failing, &refused(), path),
+            Some(Said::Failed(
+                "traffic: throttles not saved to /state/throttles.toml, trying until this log \
+                 says they are: No space left on device"
+                    .to_owned()
+            ))
+        );
+        assert_eq!(said(&failing, &refused(), path), None);
+        assert_eq!(
+            said(&failing, &Ok(()), path),
+            Some(Said::Saved(
+                "traffic: throttles saved to /state/throttles.toml again".to_owned()
+            ))
+        );
+        assert_eq!(said(&failing, &Ok(()), path), None);
     }
 
     #[test]
