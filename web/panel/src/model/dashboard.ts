@@ -18,13 +18,18 @@ import {
   type WanState,
 } from '@openfeo/client'
 
-import { DASH, portSpeed, rate, since } from './format'
+import { DASH, portSpeed, rate, since, unitScale, type RateUnit } from './format'
+import { lineOf, ordered, type DeviceRow } from './traffic'
 
 const UNKNOWN = 'Unknown'
 
-/** The WAN carrying the IPv4 default route, or failing that the first. */
+/**
+ * The WAN the dashboard is about: the one the router marks as the line (SPEC §7.5), which is
+ * the one a throttle is a share of. A router that marks none (one from before the mark) has the
+ * WAN carrying the IPv4 default route, or failing that the first.
+ */
 export function defaultWan(state: State): WanState | undefined {
-  return state.wans.find((wan) => wan.default4) ?? state.wans[0]
+  return state.wans.find((wan) => wan.line) ?? state.wans.find((wan) => wan.default4) ?? state.wans[0]
 }
 
 function plural(count: number, one: string): string {
@@ -78,19 +83,30 @@ export interface Live {
   conntrack?: { count: number; max: number } | undefined
 }
 
-/** The four tiles: download, upload, clients, connections. */
+/**
+ * The four tiles: download, upload, clients, connections. Under a rate, how full the line is
+ * that way when the config says what it carries, and then the hour's peak.
+ */
 export function tiles(state: State, live: Live): Tile[] {
-  const flow = (label: string, bitsPerSec: number | undefined, spark: number[], series: 1 | 2, most: number | undefined): Tile => {
+  const line = lineOf(state)
+  const flow = (label: string, bitsPerSec: number | undefined, spark: number[], series: 1 | 2, most: number | undefined, carries: number | undefined): Tile => {
     const tile: Tile = { label, value: DASH, spark, series }
+    const beneath: string[] = []
     if (bitsPerSec !== undefined) {
       const { value, unit } = rate(bitsPerSec)
       tile.value = value
       tile.unit = unit
+      if (carries !== undefined) {
+        beneath.push(`${Math.round((bitsPerSec / carries) * 100)}% of the line`)
+      }
     }
     if (most !== undefined) {
       // With its own unit: a number always has one, and the peak's need not be the rate's.
       const top = rate(most)
-      tile.foot = `peak ${top.value} ${top.unit} in the last hour`
+      beneath.push(`peak ${top.value} ${top.unit} in the last hour`)
+    }
+    if (beneath.length > 0) {
+      tile.foot = beneath.join(' · ')
     }
     return tile
   }
@@ -103,11 +119,74 @@ export function tiles(state: State, live: Live): Tile[] {
       ? { label: 'Connections', value: DASH }
       : { label: 'Connections', value: String(live.conntrack.count), foot: `of ${live.conntrack.max} tracked` }
   return [
-    flow('Download', live.rate?.rxBitsPerSec, live.history.rx, 1, live.peak?.rx),
-    flow('Upload', live.rate?.txBitsPerSec, live.history.tx, 2, live.peak?.tx),
+    flow('Download', live.rate?.rxBitsPerSec, live.history.rx, 1, live.peak?.rx, line?.down),
+    flow('Upload', live.rate?.txBitsPerSec, live.history.tx, 2, live.peak?.tx, line?.up),
     leased,
     tracked,
   ]
+}
+
+/**
+ * What the line is said to carry, as levels for its chart, in the chart's own unit: one each
+ * way where the config says, and one for both when they are the same. The chart draws a level
+ * only while it lies within the scale the data set.
+ */
+export function lineRules(state: State, unit: RateUnit): { value: number; label: string }[] {
+  const line = lineOf(state)
+  if (line === undefined) {
+    return []
+  }
+  const scale = unitScale(unit)
+  const level = (bitsPerSec: number, label: string) => ({ value: Number((bitsPerSec / scale).toPrecision(12)), label })
+  if (line.down !== undefined && line.down === line.up) {
+    return [level(line.down, 'line down and up')]
+  }
+  return [...(line.down === undefined ? [] : [level(line.down, 'line down')]), ...(line.up === undefined ? [] : [level(line.up, 'line up')])]
+}
+
+/** How many of the busiest devices the dashboard lists; the Traffic page has them all. */
+const BUSIEST = 5
+
+/** The heaviest devices by Traffic's own order, leaving out a held one that is away. */
+export function busiest(rows: readonly DeviceRow[]): DeviceRow[] {
+  return ordered(rows)
+    .filter((row) => row.away === undefined)
+    .slice(0, BUSIEST)
+}
+
+/** A busy device as the dashboard's table shows it: every cell as text. */
+export interface BusyRow extends Record<string, string> {
+  mac: string
+  /** What it is called: its name, or its hardware address where it gave none or has no lease. */
+  name: string
+  /** 'yes' when `name` is the device's own word. */
+  named: string
+  address: string
+  /** What it is moving each way, each with its unit; `0` for nothing at all. */
+  down: string
+  up: string
+  /** "Held to 25%" for a device that is throttled. */
+  held: string
+}
+
+export function busyRows(devices: readonly DeviceRow[]): BusyRow[] {
+  const moving = (bitsPerSec: number) => {
+    if (bitsPerSec === 0) {
+      return '0'
+    }
+    const { value, unit } = rate(bitsPerSec)
+    // The number and its unit never part at a line's end.
+    return `${value}\u00a0${unit}`
+  }
+  return devices.map((row) => ({
+    mac: row.mac,
+    name: row.named ? row.name : row.mac,
+    named: row.named ? 'yes' : '',
+    address: row.address,
+    down: moving(row.downBps),
+    up: moving(row.upBps),
+    held: row.held === undefined ? '' : `Held to ${row.held.percent}%`,
+  }))
 }
 
 interface Rate {

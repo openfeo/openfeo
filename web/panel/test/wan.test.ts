@@ -4,7 +4,7 @@
 // The WAN page (SPEC §8.4), in the shell at /wan, on a router whose one WAN is PPPoE on a
 // tagged port and carries IPv6.
 
-import { clone, ConfigSchema, create, WanSchema, type Config } from '@openfeo/client'
+import { clone, ConfigSchema, create, ShapingSchema, WanSchema, type Config } from '@openfeo/client'
 import { flushPromises, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
@@ -91,11 +91,12 @@ test('a tab per WAN with its phase, and the address chooses which is shown', asy
 test("each type shows its own fields and no other's", async () => {
   const { wrapper } = await page()
   const titles = sections(wrapper).map((section) => section.find('.ofo-formsec__title').text())
-  expect(titles).toEqual(['Connection', 'Port', 'IPv6'])
+  expect(titles).toEqual(['Connection', 'Port', 'IPv6', 'Line speed'])
   expect(sections(wrapper).map((section) => section.find('.ofo-formsec__text').text())).toEqual([
     'How this WAN gets its address from your ISP.',
     "Where the ISP's cable goes, and the VLAN it expects.",
     'Whether this WAN carries IPv6, and the prefix your LANs take theirs from.',
+    'What the line carries, from your contract or a speed test. The router cannot read it off the line. A throttle is a share of these, and the dashboard shows how full the line is.',
   ])
   const connection = () => sections(wrapper)[0]!
   const choices = connection().findAll('.ofo-choice')
@@ -483,4 +484,129 @@ test('before the config has been read the page waits, and a router with no WAN s
   expect(empty.wrapper.find('[role="tab"]').exists()).toBe(false)
   expect(empty.wrapper.text()).toContain('No WAN is set up.')
   expect(empty.errors).toEqual([])
+})
+
+// ---- What the line carries (SPEC §7.8) ----
+
+const SPEED = 'A number of Mbit/s from 0.064 to 100000, with at most three decimals.'
+
+/** The fixture's config with its WAN's line said to carry 900 Mbit/s down and 110 up. */
+function withSpeeds(): Config {
+  const config = routerConfig()
+  config.wans[0]!.shaping = create(ShapingSchema, { downloadKbit: 900_000, uploadKbit: 110_000 })
+  return config
+}
+
+test('the section is on the page with its words', async () => {
+  const { wrapper, errors } = await page()
+  // After the WAN's own settings.
+  expect(sections(wrapper).map((section) => section.find('.ofo-formsec__title').text())).toEqual(['Connection', 'Port', 'IPv6', 'Line speed'])
+  const section = sections(wrapper)[3]!
+  expect(section.find('.ofo-formsec__text').text()).toBe(
+    'What the line carries, from your contract or a speed test. The router cannot read it off the line. A throttle is a share of these, and the dashboard shows how full the line is.',
+  )
+  expect(labels(section)).toEqual(['Download', 'Upload'])
+  // Each says its unit, where the design system puts one: under the field.
+  for (const label of ['Download', 'Upload']) {
+    expect(fieldLabelled(section, label).find('.ofo-field__help').text()).toBe('In Mbit/s, such as 900 or 18.5. Leave empty if you do not know it.')
+    expect((input(section, label).element as HTMLInputElement).value).toBe('')
+  }
+  // A router that has them shows them in Mbit/s.
+  const set = await page('/wan', withSpeeds())
+  expect(['Download', 'Upload'].map((label) => (input(set.wrapper, label).element as HTMLInputElement).value)).toEqual(['900', '110'])
+  expect(errors).toEqual([])
+})
+
+test('a speed is typed in Mbit/s and kept in kbit/s, and says what it was', async () => {
+  const { wrapper, store } = await page('/wan', withSpeeds())
+  const shaping = () => store().draft.value!.wans[0]!.shaping
+  const help = (label: string) => fieldLabelled(wrapper, label).find('.ofo-field__help').text()
+  await type(wrapper, 'Download', '18.5')
+  expect(shaping()?.downloadKbit).toBe(18_500)
+  expect(help('Download')).toBe('In Mbit/s, such as 900 or 18.5. Leave empty if you do not know it. Was 900.')
+  // What is typed stays as it was typed while it means what is kept: a point in mid-air, a nought after it.
+  await type(wrapper, 'Download', '18.')
+  expect((input(wrapper, 'Download').element as HTMLInputElement).value).toBe('18.')
+  expect(shaping()?.downloadKbit).toBe(18_000)
+  await type(wrapper, 'Download', '900.0')
+  expect((input(wrapper, 'Download').element as HTMLInputElement).value).toBe('900.0')
+  expect(shaping()?.downloadKbit).toBe(900_000)
+  // The same speed typed another way is no change.
+  expect(help('Download')).toBe('In Mbit/s, such as 900 or 18.5. Leave empty if you do not know it.')
+  expect(store().changes.value).toEqual([])
+  // Both emptied, the table is gone from the config.
+  await type(wrapper, 'Download', '')
+  expect(help('Download')).toBe('In Mbit/s, such as 900 or 18.5. Leave empty if you do not know it. Was 900.')
+  expect([shaping()?.downloadKbit, shaping()?.uploadKbit]).toEqual([undefined, 110_000])
+  await type(wrapper, 'Upload', '')
+  expect(shaping()).toBeUndefined()
+  expect(store().changes.value.map((change) => [change.what, change.before, change.after])).toEqual([
+    ['line speed, download', '900 Mbit/s', 'none'],
+    ['line speed, upload', '110 Mbit/s', 'none'],
+  ])
+})
+
+test('a speed that is no number or out of range is said at its field and holds the save', async () => {
+  const { wrapper, router, store } = await page('/wan', withSpeeds())
+  const field = () => fieldLabelled(wrapper, 'Download')
+  await type(wrapper, 'Download', 'fast')
+  // Not before the field is left; and what was typed is still what it shows.
+  expect(field().classes()).not.toContain('ofo-field--error')
+  expect((field().find('input').element as HTMLInputElement).value).toBe('fast')
+  await field().find('input').trigger('blur')
+  expect(field().classes()).toContain('ofo-field--error')
+  expect(field().find('[role="alert"]').text()).toBe(SPEED)
+  expect(tabs(wrapper)[0]?.find('.ofo-pill').text()).toBe('problem')
+  // Apply changes goes to the field and asks the router nothing.
+  await wrapper.findAll('.ofo-savebar button').find((button) => button.text() === 'Apply changes')?.trigger('click')
+  await flushPromises()
+  expect(router.calls.validate).toHaveLength(0)
+  expect(document.activeElement).toBe(field().find('input').element)
+  // Out of range, and a fourth decimal, are said the same way.
+  for (const wrong of ['0.01', '100000.5', '1.2345']) {
+    await type(wrapper, 'Download', wrong)
+    expect(field().find('[role="alert"]').text(), wrong).toBe(SPEED)
+  }
+  // Put right, it is a speed again and the tab says so.
+  await type(wrapper, 'Download', '450')
+  expect(field().classes()).not.toContain('ofo-field--error')
+  expect(tabs(wrapper)[0]?.find('.ofo-pill').text()).toBe('up')
+  expect(store().draft.value!.wans[0]!.shaping?.downloadKbit).toBe(450_000)
+  await wrapper.findAll('.ofo-savebar button').find((button) => button.text() === 'Apply changes')?.trigger('click')
+  await flushPromises()
+  expect(router.calls.validate).toHaveLength(1)
+})
+
+test('the router’s violation is shown at the field', async () => {
+  const { wrapper, router, store } = await page('/wan', withSpeeds())
+  router.validation = {
+    violations: [
+      { $typeName: 'openfeo.v1.ConfigViolation', path: 'wans[0].shaping.download_kbit', code: 'line_speed', message: 'a line carries 64 kbit/s to 100 Gbit/s' },
+      { $typeName: 'openfeo.v1.ConfigViolation', path: 'wans[0].shaping.upload_kbit', code: 'line_speed', message: 'a line carries 64 kbit/s to 100 Gbit/s' },
+    ],
+    effects: [],
+    caller: undefined,
+  }
+  expect(await store().review()).toBeNull()
+  await flushPromises()
+  for (const label of ['Download', 'Upload']) {
+    expect(fieldLabelled(wrapper, label).find('[role="alert"]').text(), label).toBe('a line carries 64 kbit/s to 100 Gbit/s')
+  }
+  // Each has its field, so nothing is left for the top of the tab.
+  expect(wrapper.find('[role="tabpanel"] .refused').exists()).toBe(false)
+  // Changing the field takes away what was said of what it held.
+  await type(wrapper, 'Download', '450')
+  expect(fieldLabelled(wrapper, 'Download').classes()).not.toContain('ofo-field--error')
+  expect(fieldLabelled(wrapper, 'Upload').classes()).toContain('ofo-field--error')
+})
+
+test('a speed typed for one WAN is not shown for another', async () => {
+  const { wrapper, routes } = await page('/wan/wan0', twoWans())
+  await type(wrapper, 'Download', 'fast')
+  await routes.push('/wan/wan1')
+  await flushPromises()
+  expect((input(wrapper, 'Download').element as HTMLInputElement).value).toBe('')
+  await routes.push('/wan/wan0')
+  await flushPromises()
+  expect((input(wrapper, 'Download').element as HTMLInputElement).value).toBe('fast')
 })

@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use openfeo_api::telemetry::CounterSource;
+use openfeo_api::telemetry::{CounterSource, TrafficSource};
 use openfeo_api::{ApiDeps, Limits, Listen};
 use openfeo_config::admin::ConfigState;
 use openfeo_config::state::{Counters, LinkCounters};
@@ -25,8 +25,10 @@ use openfeo_world::health::HealthView;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::holds::Holds;
 use crate::router::CONFIG_PATH;
 use crate::routes::RouterRoutes;
+use crate::traffic::RouterTraffic;
 use crate::version::build_epoch;
 
 /// Where the listener's certificate and key are kept (SPEC §9).
@@ -48,7 +50,7 @@ type SysctlSource = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// A change in whether the counters can be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Turn {
+pub(crate) enum Turn {
     /// A read failed after one that worked, or as the first.
     Began,
     /// A read worked after one that failed.
@@ -59,12 +61,12 @@ enum Turn {
 /// the router is up, so a failure is said when it begins and when it ends: a line for each
 /// second of it would bury everything else in the log.
 #[derive(Debug, Default)]
-struct Failing(AtomicBool);
+pub(crate) struct Failing(AtomicBool);
 
 impl Failing {
     /// What there is to say of a read that `failed` or did not: nothing when the one before
     /// it went the same way.
-    fn turned(&self, failed: bool) -> Option<Turn> {
+    pub(crate) fn turned(&self, failed: bool) -> Option<Turn> {
         (self.0.swap(failed, Ordering::Relaxed) != failed).then_some(if failed {
             Turn::Began
         } else {
@@ -171,6 +173,8 @@ pub struct Boot {
     pub log: Arc<Ring>,
     /// The netlink monitor's view of the kernel, for `DiagnosticsService.DumpRoutes`.
     pub cache: watch::Receiver<Arc<Cache>>,
+    /// The task that keeps the throttles, for `TrafficService`.
+    pub holds: Holds,
 }
 
 /// Run the API as a supervised task: restarted if it dies, named by health if it will not
@@ -186,9 +190,12 @@ pub fn spawn(
 ) {
     let (publisher, world, health) = (publisher.clone(), world.clone(), health.clone());
     let counters: Arc<dyn CounterSource> = Arc::new(RouterCounters::new(nl.clone()));
+    // One reader for as long as the router runs, as the counters are: its totals are what it
+    // has added up since it started, and an API that is started again goes on from them.
+    let traffic: Arc<dyn TrafficSource> = Arc::new(RouterTraffic::new(world.clone()));
     supervisor.spawn("api", move || {
         let (publisher, world, health) = (publisher.clone(), world.clone(), health.clone());
-        let counters = counters.clone();
+        let (counters, traffic) = (counters.clone(), traffic.clone());
         let restarts = restarts.clone();
         let Boot {
             config_state,
@@ -197,6 +204,7 @@ pub fn spawn(
             confirm_secs,
             log,
             cache,
+            holds,
         } = boot.clone();
         let routes = Arc::new(RouterRoutes::new(cache, world.clone()));
         async move {
@@ -221,6 +229,8 @@ pub fn spawn(
                 restarter: Arc::new(restarts.clone()),
                 log,
                 routes,
+                traffic,
+                throttler: Arc::new(holds),
             })
             .await
         }

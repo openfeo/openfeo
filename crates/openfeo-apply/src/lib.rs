@@ -5,8 +5,9 @@
 //! and issue the netlink operations that close the gap. Appliers own only what they tag: bridges
 //! named `br-*`, ports enslaved to them, global-scope addresses on the interfaces OpenFeO manages,
 //! and routes with `RTPROT_OPENFEO`. Kernel-originated state and anything on other interfaces is
-//! never touched. The nft applier replaces `table inet openfeo` through libnftables; the sysctl
-//! applier writes the forwarding levers. A failed operation is reported at the end of a
+//! never touched. The nft applier replaces `table inet openfeo` through libnftables; the traffic
+//! applier keeps the two `openfeo_traffic` tables and the caps in them; the sysctl applier writes
+//! the forwarding levers. A failed operation is reported at the end of a
 //! best-effort pass; the caller retries with backoff and the next World.
 
 #![forbid(unsafe_code)]
@@ -15,6 +16,7 @@ pub mod links;
 pub mod nft;
 pub mod routing;
 pub mod sysctl;
+pub mod traffic;
 
 /// What one pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

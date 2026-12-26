@@ -131,6 +131,21 @@ test('the leases are subscribed again on the new socket', () => {
   expect(tables).toEqual([7n])
 })
 
+test('the traffic is subscribed again on the new socket', () => {
+  const { router, socket, timers } = setup()
+  const reads: bigint[] = []
+  router.subscribe('traffic', (read) => reads.push(read.monotonicMs))
+  socket().accept()
+  socket().drop(1006)
+  timers.advance(500)
+  socket().accept()
+  expect(socket().kinds()).toEqual(['auth', 'subscribe'])
+  const frame = socket().last()
+  expect(frame.body.case === 'subscribe' && frame.body.value.topic).toBe('traffic')
+  socket().receive({ id: 0, body: { case: 'telemetry', value: { topic: 'traffic', body: { case: 'traffic', value: { monotonicMs: 7n } } } } })
+  expect(reads).toEqual([7n])
+})
+
 test('what was waiting when the socket dropped is rejected UNAVAILABLE and not sent again', async () => {
   const { router, socket, timers } = setup()
   router.subscribe('state', () => undefined)

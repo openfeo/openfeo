@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 Andrew Newton
 
-import { clone, WanSchema, type Wan } from '@openfeo/client'
+import { clone, create, ShapingSchema, WanSchema, type Wan } from '@openfeo/client'
 import { expect, test } from 'vitest'
 
-import { ipv6On, nameProblem, newWan, portOptions, setIpv6, setType, typeOf, WAN_FIELDS, wanProblems } from '../src/model/wan'
+import { ipv6On, mbitText, nameProblem, newWan, portOptions, setIpv6, setLineSpeed, setType, toKbit, typeOf, WAN_FIELDS, wanProblems } from '../src/model/wan'
 import { labConfig, routerConfig, state } from './fixtures'
 
 test('a type left and come back to keeps what was typed for it', () => {
@@ -177,4 +177,65 @@ test('what is wrong with a WAN as typed is said by its field', () => {
     expect(WAN_FIELDS).toContain(path)
   }
   expect(WAN_FIELDS).toEqual(expect.arrayContaining(['port', 'vlan', 'priority', 'pppoe.username', 'pppoe.password', 'dhcp.hostname', 'ipv6.prefix']))
+})
+
+// ---- What the line carries (SPEC §7.8): typed in Mbit/s, kept in kbit/s ----
+
+test('a speed is shown in Mbit/s and kept in kbit/s', () => {
+  // The three forms: a whole number, one with a decimal, and none.
+  expect([mbitText(900_000), mbitText(18_500), mbitText(undefined)]).toEqual(['900', '18.5', ''])
+  expect([toKbit('900'), toKbit('18.5'), toKbit('')]).toEqual([900_000, 18_500, undefined])
+  // As small as the router takes, and the decimals that are there and no more.
+  expect([mbitText(64), mbitText(1_000_000), mbitText(4_625)]).toEqual(['0.064', '1000', '4.625'])
+  expect([toKbit('0.064'), toKbit('18.50'), toKbit('18.'), toKbit('.5'), toKbit(' 900 ')]).toEqual([64, 18_500, 18_000, 500, 900_000])
+  // What is no number of Mbit/s is no speed; one too large for the config is the most it holds.
+  expect(['abc', '18,5', '1e3', '-5', '1.2.3', '.', '0x10'].map(toKbit)).toEqual([undefined, undefined, undefined, undefined, undefined, undefined, undefined])
+  expect(toKbit('99999999999')).toBe(0xffffffff)
+  // Every speed the config can hold is typed back as it is shown.
+  for (const kbit of [64, 999, 1_000, 18_500, 900_000, 100_000_000]) {
+    expect(toKbit(mbitText(kbit)), String(kbit)).toBe(kbit)
+  }
+})
+
+test('clearing both speeds takes the table out of the config', () => {
+  const wan = labConfig().wans[0]!
+  expect(wan.shaping).toBeUndefined()
+  setLineSpeed(wan, 'download', 900_000)
+  expect([wan.shaping?.downloadKbit, wan.shaping?.uploadKbit]).toEqual([900_000, undefined])
+  setLineSpeed(wan, 'upload', 110_000)
+  expect([wan.shaping?.downloadKbit, wan.shaping?.uploadKbit]).toEqual([900_000, 110_000])
+  setLineSpeed(wan, 'download', undefined)
+  expect([wan.shaping?.downloadKbit, wan.shaping?.uploadKbit]).toEqual([undefined, 110_000])
+  setLineSpeed(wan, 'upload', undefined)
+  expect(wan.shaping).toBeUndefined()
+  // Where the router's own config has the table with nothing in it, that is its spelling of
+  // no speed: typing one and taking it out again is no change.
+  const base = labConfig().wans[0]!
+  base.shaping = create(ShapingSchema, {})
+  const draft = clone(WanSchema, base)
+  setLineSpeed(draft, 'download', 900_000, base)
+  setLineSpeed(draft, 'download', undefined, base)
+  expect(draft.shaping).toEqual(create(ShapingSchema, {}))
+})
+
+test('a speed that is no number or out of range is said by its field', () => {
+  const SAID = 'A number of Mbit/s from 0.064 to 100000, with at most three decimals.'
+  const wan = labConfig().wans[0]!
+  expect(wanProblems(wan)).toEqual({})
+  // What the config holds is checked as it stands.
+  setLineSpeed(wan, 'download', 63)
+  setLineSpeed(wan, 'upload', 100_000_001)
+  expect(wanProblems(wan)).toEqual({ 'shaping.download_kbit': SAID, 'shaping.upload_kbit': SAID })
+  setLineSpeed(wan, 'download', 64)
+  setLineSpeed(wan, 'upload', 100_000_000)
+  expect(wanProblems(wan)).toEqual({})
+  // What was typed and is no speed at all is not in the config, so it is checked as typed.
+  setLineSpeed(wan, 'download', undefined)
+  expect(wanProblems(wan, { download: 'abc' })).toEqual({ 'shaping.download_kbit': SAID })
+  expect(wanProblems(wan, { download: '', upload: '110' })).toEqual({})
+  // A fourth decimal would be rounded away without a word.
+  setLineSpeed(wan, 'download', 1_235)
+  expect(wanProblems(wan, { download: '1.2345' })).toEqual({ 'shaping.download_kbit': SAID })
+  expect(wanProblems(wan, { download: '1.235' })).toEqual({})
+  expect(WAN_FIELDS).toEqual(expect.arrayContaining(['shaping.download_kbit', 'shaping.upload_kbit']))
 })

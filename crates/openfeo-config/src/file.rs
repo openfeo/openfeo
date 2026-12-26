@@ -134,6 +134,24 @@ pub fn render_dhcp4_server_leases(
     to_toml(leases)
 }
 
+/// Parse `/state/throttles.toml` (SPEC §5.2): the devices held to a share of the line.
+///
+/// # Errors
+///
+/// As [`parse`].
+pub fn parse_throttles(text: &str) -> Result<crate::Throttles, ConfigError> {
+    from_table(table(text)?)
+}
+
+/// Render `/state/throttles.toml`.
+///
+/// # Errors
+///
+/// As [`render`].
+pub fn render_throttles(throttles: &crate::Throttles) -> Result<String, ConfigError> {
+    to_toml(throttles)
+}
+
 /// The TOML document as a table, the form migrations work on.
 ///
 /// # Errors

@@ -33,7 +33,7 @@ use crate::keeper::Why;
 use crate::limits::{MAX_FRAME, MAX_SOCKETS};
 use crate::logs::{Batch, LogFeed};
 use crate::server::{ApiError, Shared};
-use crate::telemetry::CountersSub;
+use crate::telemetry::{CountersSub, TrafficSub};
 
 /// Close code: the token was good but every place is taken; try again later.
 pub const CLOSE_TRY_LATER: u16 = 1013;
@@ -188,6 +188,13 @@ pub(crate) async fn perform(
         Some(request::Body::Reboot(_)) => response::Body::Reboot(shared.reboot(at.peer)),
         Some(request::Body::Logs(ask)) => response::Body::Logs(shared.logs(&ask)?),
         Some(request::Body::DumpRoutes(_)) => response::Body::DumpRoutes(shared.dump_routes()),
+        Some(request::Body::GetTraffic(_)) => response::Body::GetTraffic(shared.traffic()),
+        Some(request::Body::ThrottleDevice(ask)) => {
+            response::Body::ThrottleDevice(shared.throttle_device(&ask, at.peer).await?)
+        }
+        Some(request::Body::LiftThrottle(ask)) => {
+            response::Body::LiftThrottle(shared.lift_throttle(&ask, at.peer).await?)
+        }
         None => {
             return Err(ApiError::new(
                 ErrorCode::InvalidArgument,
@@ -225,6 +232,7 @@ fn frame(message: &ServerMsg) -> Message {
 struct Feeds {
     events: broadcast::Receiver<Arc<openfeo_world::Event>>,
     counters: Option<CountersSub>,
+    traffic: Option<TrafficSub>,
     /// The connection's place in the log, while it is subscribed to it.
     logs: Option<LogFeed>,
     had_state: bool,
@@ -238,6 +246,18 @@ struct Newly {
 }
 
 impl Feeds {
+    /// Following the events from now, and nothing else yet.
+    fn new(shared: &Shared) -> Self {
+        Feeds {
+            events: shared.publisher.events(),
+            counters: None,
+            traffic: None,
+            logs: None,
+            had_state: false,
+            had_leases: false,
+        }
+    }
+
     /// Take a place in the log for a connection that has just subscribed to it, and give it
     /// up for one that no longer is.
     fn follow_log(&mut self, conn: &Conn, shared: &Shared) {
@@ -248,12 +268,17 @@ impl Feeds {
         }
     }
 
-    /// Take up or drop the counters as the connection wants them, and say which of `state`
-    /// and `leases` it has just subscribed to.
+    /// Take up or drop the counters and the reads of the devices as the connection wants
+    /// them, and say which of `state` and `leases` it has just subscribed to.
     fn follow(&mut self, conn: &Conn, shared: &Arc<Shared>) -> Newly {
         match (conn.wants(Topic::Counters), self.counters.is_some()) {
             (true, false) => self.counters = Some(shared.telemetry.subscribe()),
             (false, true) => self.counters = None,
+            _ => {}
+        }
+        match (conn.wants(Topic::Traffic), self.traffic.is_some()) {
+            (true, false) => self.traffic = Some(shared.telemetry.subscribe_traffic()),
+            (false, true) => self.traffic = None,
             _ => {}
         }
         let (wants_state, wants_leases) = (conn.wants(Topic::State), conn.wants(Topic::Leases));
@@ -267,12 +292,43 @@ impl Feeds {
     }
 }
 
-async fn next_counters(
+/// One sample the telemetry sent: the links' counters, or a read of the devices.
+enum Sample {
+    Counters(openfeo_config::state::Counters),
+    Traffic(openfeo_config::state::Traffic),
+}
+
+impl Sample {
+    /// Hand it to the connection, which keeps the newest of each kind it is subscribed to.
+    fn push(&self, conn: &mut Conn) {
+        match self {
+            Sample::Counters(counters) => conn.push_counters(counters),
+            Sample::Traffic(traffic) => conn.push_traffic(traffic),
+        }
+    }
+}
+
+/// The next sample of the kinds a connection follows; never, for one that follows neither,
+/// and `None` when the telemetry task is gone.
+async fn next_sample(
     counters: &mut Option<CountersSub>,
-) -> Option<openfeo_config::state::Counters> {
-    match counters {
-        Some(sub) => sub.changed().await,
-        None => std::future::pending().await,
+    traffic: &mut Option<TrafficSub>,
+) -> Option<Sample> {
+    let counters = async {
+        match counters {
+            Some(sub) => sub.changed().await,
+            None => std::future::pending().await,
+        }
+    };
+    let traffic = async {
+        match traffic {
+            Some(sub) => sub.changed().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        sample = counters => sample.map(Sample::Counters),
+        read = traffic => read.map(Sample::Traffic),
     }
 }
 
@@ -292,13 +348,7 @@ async fn drive(socket: WebSocket, mut slot: Slot, at: Arrival) {
     let mut conn = Conn::new();
     let mut world = shared.world.clone();
     let mut ended = shared.sessions_ended.subscribe();
-    let mut feeds = Feeds {
-        events: shared.publisher.events(),
-        counters: None,
-        logs: None,
-        had_state: false,
-        had_leases: false,
-    };
+    let mut feeds = Feeds::new(&shared);
     let auth_deadline = tokio::time::sleep(limits.auth_frame);
     tokio::pin!(auth_deadline);
     let mut pings =
@@ -355,11 +405,11 @@ async fn drive(socket: WebSocket, mut slot: Slot, at: Arrival) {
                 conn.push_logs(shared.log_batch(&batch.lines), batch.lost);
                 Vec::new()
             }
-            sample = next_counters(&mut feeds.counters) => {
-                match sample {
-                    Some(counters) => conn.push_counters(&counters),
-                    None => return,
-                }
+            sample = next_sample(&mut feeds.counters, &mut feeds.traffic) => {
+                let Some(sample) = sample else {
+                    return;
+                };
+                sample.push(&mut conn);
                 Vec::new()
             }
             changed = ended.changed() => {

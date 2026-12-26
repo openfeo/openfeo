@@ -24,6 +24,12 @@ export interface ChartTick {
   label: string
 }
 
+/** A level across the whole plot with a short label: what the line itself can carry. */
+export interface ChartRule {
+  value: number
+  label: string
+}
+
 /** The box's height, and where in it the plot lies: the top of the scale and zero. */
 export const HEIGHT = 220
 export const TOP = 12
@@ -77,6 +83,16 @@ export function across(at: number, from: number, to: number, width: number): num
 export function height(value: number, top: number): number {
   const part = Number.isFinite(value) && value > 0 && top > 0 ? Math.min(value / top, 1) : 0
   return BOTTOM - part * (BOTTOM - TOP)
+}
+
+/**
+ * How high a rule lies, when it has a place in the plot: above nothing and at or under the
+ * top of the scale. The scale is the data's; a rule outside it is not drawn, and does not
+ * stretch it (a quiet hour drawn to the line's own speed would be flat). To a tenth, as the
+ * paths are.
+ */
+export function ruleHeight(value: number, top: number): number | undefined {
+  return Number.isFinite(value) && value > 0 && value <= top ? Math.round(height(value, top) * 10) / 10 : undefined
 }
 
 /** Each run's points that lie in the range, as places in the box; a run with none is left out. */

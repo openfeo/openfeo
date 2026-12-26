@@ -18,6 +18,8 @@ pub const EVENT_QUEUE: usize = 256;
 /// The most links one `GetHistory` names. An hour of one link is up to about 90 KiB on the
 /// wire, so an hour of each of eight fits a frame.
 pub const MAX_HISTORY_LINKS: usize = 8;
+/// The longest a temporary throttle lasts, in seconds: 720 hours (SPEC §7.5).
+pub const MAX_THROTTLE_SECS: u32 = 2_592_000;
 /// Recent events kept for a subscriber's backlog.
 pub const EVENT_BACKLOG: usize = 256;
 /// The most lines of the log one `Logs` answer holds, and what a `limit` of 0 means.

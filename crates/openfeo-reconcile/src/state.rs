@@ -13,12 +13,15 @@ use openfeo_config::portname::parse_port_ref;
 use openfeo_config::state::{
     AddressOrigin, AddressState, ConfigEffect, ConfigEffectKind, ConfigProblem, DnsResolver,
     DnsState, LanState, PendingConfig, PortState, PortUse, PortUseKind, State, SystemState,
-    WanKind, WanState,
+    Throttle, ThrottleIdle, WanKind, WanState,
 };
 use openfeo_config::{Lan, Wan, wan::Kind};
 use openfeo_world::health::HealthView;
-use openfeo_world::{AddrFact, Effect, EffectKind, WanPhase, World};
+use openfeo_world::{
+    AddrFact, Effect, EffectKind, HoldFact, MacAddr, TrafficApplied, WanPhase, World,
+};
 
+use crate::traffic::{cap_of, line, line_speeds};
 use crate::wan::{phase, reason};
 use crate::{bridge_name, wan_netdev};
 
@@ -66,6 +69,40 @@ pub fn state(world: &World, system: &SystemFacts) -> State {
             .map(|addr| address_state(world, addr))
             .collect(),
         dns: Some(dns_state(world)),
+        throttles: world
+            .holds
+            .iter()
+            .map(|(mac, hold)| throttle(world, *mac, hold))
+            .collect(),
+    }
+}
+
+/// What `State` says of `mac`'s hold; `None` when it has none.
+#[must_use]
+pub fn throttle_pb(world: &World, mac: MacAddr) -> Option<Throttle> {
+    world.holds.get(&mac).map(|hold| throttle(world, mac, hold))
+}
+
+/// One hold as the wire says it: in force with the caps the kernel holds, or idle and why. The
+/// line's speed comes first: without it there is no cap to apply, whatever the kernel has.
+fn throttle(world: &World, mac: MacAddr, hold: &HoldFact) -> Throttle {
+    let (idle, cap) = match line_speeds(world) {
+        None => (ThrottleIdle::NoLineSpeed, None),
+        Some(_) if world.traffic_applied != TrafficApplied::Applied => {
+            (ThrottleIdle::NotApplied, None)
+        }
+        Some(speeds) => (
+            ThrottleIdle::Unspecified,
+            Some(cap_of(hold.percent, speeds)),
+        ),
+    };
+    Throttle {
+        mac: mac.to_string(),
+        percent: u32::from(hold.percent),
+        ends_uptime_ms: hold.ends_boot_ms,
+        down_bps: cap.map_or(0, |cap| cap.down * 8),
+        up_bps: cap.map_or(0, |cap| cap.up * 8),
+        idle: idle.into(),
     }
 }
 
@@ -237,7 +274,11 @@ fn wan_state(world: &World, wan: &Wan, system: &SystemFacts) -> WanState {
         ipv6_prefixes.extend(fact.prefixes.iter().map(|prefix| prefix.net.to_string()));
     }
     let status = world.wan_status.get(&wan.name);
+    let shaping = wan.shaping.as_ref();
     WanState {
+        line_download_kbit: shaping.and_then(|shaping| shaping.download_kbit),
+        line_upload_kbit: shaping.and_then(|shaping| shaping.upload_kbit),
+        line: line(world).is_some_and(|line| line.name == wan.name),
         name: wan.name.clone(),
         kind: kind.into(),
         port: wan.port.clone(),
@@ -393,6 +434,7 @@ mod tests {
     use super::*;
     use crate::derive::derive;
     use crate::fixtures;
+    use crate::traffic::tests::{DEVICE, default_through, held, two_wans, with_speeds};
     use crate::wan::tests::lit;
 
     fn system() -> SystemFacts {
@@ -647,6 +689,184 @@ mod tests {
         ] {
             let world = seen(world, &[("p0", "203.0.113.100/24")], 1_000);
             insta::assert_yaml_snapshot!(name, state(&world, &system()));
+        }
+    }
+
+    fn line_flags(world: &World) -> Vec<(String, bool)> {
+        state(world, &system())
+            .wans
+            .into_iter()
+            .map(|wan| (wan.name, wan.line))
+            .collect()
+    }
+
+    #[test]
+    fn a_wan_says_what_its_line_carries_and_one_wan_is_the_line() {
+        let mut world = with_speeds(two_wans(), Some(900_000), Some(110_000));
+        world.routes = Arc::default();
+        default_through(&mut world, false, "p1");
+        let wans = state(&world, &system()).wans;
+        assert_eq!(
+            line_flags(&world),
+            [("wan0".to_owned(), false), ("wan1".to_owned(), true)]
+        );
+        assert_eq!(
+            (wans[0].line_download_kbit, wans[0].line_upload_kbit),
+            (Some(900_000), Some(110_000))
+        );
+        assert_eq!(
+            (wans[1].line_download_kbit, wans[1].line_upload_kbit),
+            (None, None),
+            "the line says nothing of its speed, and takes none from the other"
+        );
+
+        // One direction alone is said alone.
+        let world = with_speeds(two_wans(), Some(900_000), None);
+        let wans = state(&world, &system()).wans;
+        assert_eq!(
+            (wans[0].line_download_kbit, wans[0].line_upload_kbit),
+            (Some(900_000), None)
+        );
+    }
+
+    #[test]
+    fn with_no_default_route_the_lowest_priority_wan_is_still_the_line() {
+        let mut world = two_wans();
+        world.routes = Arc::default();
+        assert_eq!(
+            line_flags(&world),
+            [("wan0".to_owned(), true), ("wan1".to_owned(), false)]
+        );
+        Arc::make_mut(&mut world.config).wans[1].priority = 1;
+        assert_eq!(
+            line_flags(&world),
+            [("wan0".to_owned(), false), ("wan1".to_owned(), true)]
+        );
+        // And a router with no WAN has no line.
+        Arc::make_mut(&mut world.config).wans.clear();
+        assert_eq!(line_flags(&world), []);
+    }
+
+    /// The static world, its line carrying 900 down and 110 up, one device held to `percent`
+    /// until `ends_boot_ms`, and the kernel having the caps.
+    fn held_world(percent: u8, ends_boot_ms: Option<u64>) -> World {
+        let mut world = held(
+            with_speeds(fixtures::static_world(), Some(900_000), Some(110_000)),
+            percent,
+        );
+        world.holds = Arc::new(
+            world
+                .holds
+                .keys()
+                .map(|mac| {
+                    (
+                        *mac,
+                        HoldFact {
+                            percent,
+                            ends_boot_ms,
+                        },
+                    )
+                })
+                .collect(),
+        );
+        world.traffic_applied = TrafficApplied::Applied;
+        world
+    }
+
+    #[test]
+    fn a_hold_in_force_says_its_caps_and_its_end() {
+        let world = held_world(25, Some(7_200_000));
+        let throttle = Throttle {
+            mac: "02:00:00:00:00:c1".to_owned(),
+            percent: 25,
+            ends_uptime_ms: Some(7_200_000),
+            down_bps: 225_000_000,
+            up_bps: 27_500_000,
+            idle: ThrottleIdle::Unspecified.into(),
+        };
+        assert_eq!(throttle_pb(&world, DEVICE), Some(throttle.clone()));
+        assert_eq!(state(&world, &system()).throttles, [throttle]);
+        assert_eq!(
+            throttle_pb(&world, MacAddr([0x02, 0, 0, 0, 0, 0xd1])),
+            None,
+            "a device that is not held"
+        );
+        // Until it is lifted: no end.
+        let world = held_world(50, None);
+        let throttle = throttle_pb(&world, DEVICE).unwrap();
+        assert_eq!(throttle.ends_uptime_ms, None);
+        assert_eq!((throttle.percent, throttle.down_bps), (50, 450_000_000));
+    }
+
+    #[test]
+    fn throttles_are_listed_in_the_order_of_their_addresses() {
+        let mut world = held_world(25, None);
+        let mut holds = (*world.holds).clone();
+        let fact = holds[&DEVICE].clone();
+        holds.insert(MacAddr([0x02, 0, 0, 0, 0, 0x0a]), fact.clone());
+        holds.insert(MacAddr([0x52, 0x54, 0, 0, 0, 1]), fact);
+        world.holds = Arc::new(holds);
+        let listed: Vec<String> = state(&world, &system())
+            .throttles
+            .into_iter()
+            .map(|throttle| throttle.mac)
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "02:00:00:00:00:0a",
+                "02:00:00:00:00:c1",
+                "52:54:00:00:00:01"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hold_with_no_line_speed_says_so() {
+        for (down, up) in [(None, None), (Some(900_000), None), (None, Some(110_000))] {
+            let mut world = held_world(25, Some(7_200_000));
+            world = with_speeds(world, down, up);
+            let throttle = throttle_pb(&world, DEVICE).unwrap();
+            assert_eq!(
+                throttle.idle(),
+                ThrottleIdle::NoLineSpeed,
+                "{down:?} {up:?}"
+            );
+            assert_eq!((throttle.down_bps, throttle.up_bps), (0, 0));
+            assert_eq!(
+                (throttle.percent, throttle.ends_uptime_ms),
+                (25, Some(7_200_000))
+            );
+        }
+        // No shaping table at all, and no WAN at all.
+        let mut world = held_world(25, None);
+        Arc::make_mut(&mut world.config).wans[0].shaping = None;
+        assert_eq!(
+            throttle_pb(&world, DEVICE).unwrap().idle(),
+            ThrottleIdle::NoLineSpeed
+        );
+        Arc::make_mut(&mut world.config).wans.clear();
+        assert_eq!(
+            throttle_pb(&world, DEVICE).unwrap().idle(),
+            ThrottleIdle::NoLineSpeed
+        );
+        // The line's speed is what is missing, whatever the kernel has.
+        world.traffic_applied = TrafficApplied::Refused;
+        assert_eq!(
+            throttle_pb(&world, DEVICE).unwrap().idle(),
+            ThrottleIdle::NoLineSpeed
+        );
+    }
+
+    #[test]
+    fn a_hold_not_yet_applied_says_so() {
+        for applied in [TrafficApplied::NotYet, TrafficApplied::Refused] {
+            let mut world = held_world(25, Some(7_200_000));
+            world.traffic_applied = applied;
+            let throttle = throttle_pb(&world, DEVICE).unwrap();
+            assert_eq!(throttle.idle(), ThrottleIdle::NotApplied, "{applied:?}");
+            assert_eq!((throttle.down_bps, throttle.up_bps), (0, 0));
+            assert_eq!(state(&world, &system()).throttles, [throttle]);
         }
     }
 

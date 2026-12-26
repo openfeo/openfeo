@@ -1,0 +1,10 @@
+[[throttles]]
+mac = "02:00:00:00:00:a1"
+percent = 25
+secs = 3600
+ends_unix = 1800003600
+
+[[throttles]]
+mac = "02:00:00:00:00:b1"
+percent = 50
+secs = 0

@@ -14,13 +14,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use openfeo_config::Admin;
 use openfeo_config::admin::{ConfigState, write_password_hash};
 use openfeo_config::api::{
-    DumpRoutesResponse, ErrorCode, GetStatusResponse, LogBatch, LogsRequest, LogsResponse, Session,
+    DumpRoutesResponse, ErrorCode, GetStatusResponse, GetTrafficResponse, LiftThrottleRequest,
+    LiftThrottleResponse, LogBatch, LogsRequest, LogsResponse, Session, ThrottleDeviceRequest,
+    ThrottleDeviceResponse,
 };
 use openfeo_config::state::State;
-use openfeo_reconcile::state::{SystemFacts, state};
+use openfeo_reconcile::state::{SystemFacts, state, throttle_pb};
+use openfeo_reconcile::traffic::line_speeds;
 use openfeo_runtime::clock::boot_ms;
 use openfeo_runtime::log::{Filter, Line, Ring};
 use openfeo_runtime::{Publisher, WorldRx};
+use openfeo_world::MacAddr;
 use openfeo_world::health::HealthView;
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -131,6 +135,61 @@ pub fn line_restart_asked(from: IpAddr) -> String {
     format!("system: restart asked from {from}")
 }
 
+/// `traffic: throttle of 02:00:00:00:00:c1 to 25% for 3600 s asked from 192.168.1.23`, or
+/// `... to 25% until lifted asked from ...` for one with no end.
+#[must_use]
+pub fn line_throttle_asked(mac: MacAddr, percent: u8, secs: u32, from: IpAddr) -> String {
+    if secs == 0 {
+        format!("traffic: throttle of {mac} to {percent}% until lifted asked from {from}")
+    } else {
+        format!("traffic: throttle of {mac} to {percent}% for {secs} s asked from {from}")
+    }
+}
+
+/// `traffic: lift of 02:00:00:00:00:c1 asked from 192.168.1.23`.
+#[must_use]
+pub fn line_lift_asked(mac: MacAddr, from: IpAddr) -> String {
+    format!("traffic: lift of {mac} asked from {from}")
+}
+
+/// The device a call names: six pairs of hex digits joined by colons, in either case, and
+/// one device's own address (the leases write it so, in lower case; SPEC §8.3).
+fn device(mac: &str) -> Result<MacAddr, ApiError> {
+    let pairs = mac.len() == 17
+        && mac.bytes().enumerate().all(|(at, byte)| {
+            if at % 3 == 2 {
+                byte == b':'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        });
+    let mac: MacAddr = pairs
+        .then(|| mac.parse().ok())
+        .flatten()
+        .ok_or_else(|| ApiError::new(ErrorCode::InvalidArgument, "not a hardware address"))?;
+    // The low bit of the first octet marks a group address: broadcast, or multicast.
+    if mac.0[0] & 1 == 1 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidArgument,
+            "a group address is not one device",
+        ));
+    }
+    Ok(mac)
+}
+
+/// Why the router did not take a throttle or a lift, as a caller is told.
+fn refused(refusal: crate::ThrottleRefusal) -> ApiError {
+    match refusal {
+        crate::ThrottleRefusal::Full => ApiError::new(
+            ErrorCode::ResourceExhausted,
+            "256 devices are throttled already; lift one first",
+        ),
+        crate::ThrottleRefusal::Unavailable => {
+            ApiError::new(ErrorCode::Unavailable, "the router is restarting")
+        }
+    }
+}
+
 /// `admin: login from 192.168.1.23`.
 #[must_use]
 pub fn line_login(from: IpAddr) -> String {
@@ -211,6 +270,8 @@ pub struct Shared {
     pub(crate) log: Arc<Ring>,
     /// Where the kernel's routes are read from.
     routes: Arc<dyn crate::RouteSource>,
+    /// How a throttle is asked of the router.
+    throttler: Arc<dyn crate::Throttler>,
     /// One password change at a time: the check for "no password yet" and the write are one
     /// step.
     password: tokio::sync::Mutex<()>,
@@ -272,6 +333,8 @@ pub struct SharedParts {
     pub log: Arc<Ring>,
     /// Where the kernel's routes are read from.
     pub routes: Arc<dyn crate::RouteSource>,
+    /// How a throttle is asked of the router.
+    pub throttler: Arc<dyn crate::Throttler>,
 }
 
 impl Shared {
@@ -300,6 +363,7 @@ impl Shared {
             restarter: parts.restarter,
             log: parts.log,
             routes: parts.routes,
+            throttler: parts.throttler,
             limits: parts.limits,
             fingerprint: watch::Sender::new(String::new()),
             sessions_ended: watch::Sender::new(0),
@@ -651,6 +715,80 @@ impl Shared {
         }
     }
 
+    /// Every device's totals at the newest read (SPEC §7.5, §8.3); none before the first.
+    #[must_use]
+    pub fn traffic(&self) -> GetTrafficResponse {
+        GetTrafficResponse {
+            traffic: self.telemetry.traffic(),
+        }
+    }
+
+    /// Hold a device to a share of the line, at once: a throttle is state, not config, and
+    /// has no confirm window. Answers the throttle as [`Self::state`] carries it, which is
+    /// in force or says why it is not. A device the router has never seen may be held.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_ARGUMENT` for an address that is not one device's, a share outside 1 to 99
+    /// percent, or a time over [`crate::limits::MAX_THROTTLE_SECS`]; `FAILED_PRECONDITION`
+    /// when the line's speed is not known in both directions, since a share of it is then
+    /// no number; `RESOURCE_EXHAUSTED` when the router holds as many as it can; `UNAVAILABLE`
+    /// when the task that keeps them is not there to answer.
+    pub async fn throttle_device(
+        &self,
+        ask: &ThrottleDeviceRequest,
+        from: IpAddr,
+    ) -> Result<ThrottleDeviceResponse, ApiError> {
+        let mac = device(&ask.mac)?;
+        let percent = u8::try_from(ask.percent)
+            .ok()
+            .filter(|percent| (1..=99).contains(percent))
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::InvalidArgument,
+                    "a share is from 1 to 99 percent",
+                )
+            })?;
+        if ask.secs > crate::limits::MAX_THROTTLE_SECS {
+            return Err(ApiError::new(
+                ErrorCode::InvalidArgument,
+                "a throttle lasts at most 720 hours",
+            ));
+        }
+        if line_speeds(&self.world.borrow()).is_none() {
+            return Err(ApiError::new(
+                ErrorCode::FailedPrecondition,
+                "the line's speed is not set in both directions",
+            ));
+        }
+        info!("{}", line_throttle_asked(mac, percent, ask.secs, from));
+        self.throttler
+            .throttle(mac, percent, ask.secs)
+            .await
+            .map_err(refused)?;
+        // The router's task has it in the World before it answers.
+        Ok(ThrottleDeviceResponse {
+            throttle: throttle_pb(&self.world.borrow(), mac),
+        })
+    }
+
+    /// Let a device go. One that is not held is let go all the same.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_ARGUMENT` for an address that is not one device's; `UNAVAILABLE` when the
+    /// task that keeps the throttles is not there to answer.
+    pub async fn lift_throttle(
+        &self,
+        ask: &LiftThrottleRequest,
+        from: IpAddr,
+    ) -> Result<LiftThrottleResponse, ApiError> {
+        let mac = device(&ask.mac)?;
+        info!("{}", line_lift_asked(mac, from));
+        self.throttler.lift(mac).await.map_err(refused)?;
+        Ok(LiftThrottleResponse {})
+    }
+
     /// Lines of the log as a push carries them, with the two clocks now.
     #[must_use]
     pub fn log_batch(&self, lines: &[Line]) -> LogBatch {
@@ -789,7 +927,10 @@ pub(crate) mod tests {
             world,
             publisher: Arc::new(publisher),
             health,
-            telemetry: Telemetry::new(Arc::new(NoCounters)),
+            telemetry: Telemetry::new(
+                Arc::new(NoCounters),
+                Arc::new(crate::testing::Reads::default()),
+            ),
             config_path,
             config_state,
             version: "0.4.0-test".to_owned(),
@@ -799,6 +940,7 @@ pub(crate) mod tests {
             restarter: Arc::new(crate::testing::Counted::default()),
             log: Arc::new(Ring::new(openfeo_runtime::log::DEFAULT_RING_BYTES)),
             routes: Arc::new(crate::testing::Routes::default()),
+            throttler: Arc::new(crate::testing::Nobody),
         });
         shared.fingerprint.send_replace("AB:CD".to_owned());
         (shared, dir)

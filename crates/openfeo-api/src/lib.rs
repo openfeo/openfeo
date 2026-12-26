@@ -29,20 +29,22 @@ pub(crate) mod testing;
 pub mod watched;
 pub mod ws;
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use openfeo_config::admin::ConfigState;
 use openfeo_runtime::log::Ring;
 use openfeo_runtime::supervise::TaskError;
 use openfeo_runtime::{Publisher, WorldRx};
-use openfeo_world::World;
 use openfeo_world::health::HealthView;
+use openfeo_world::{MacAddr, World};
 use tokio::sync::watch;
 
 pub use crate::server::Limits;
-use crate::telemetry::CounterSource;
+use crate::telemetry::{CounterSource, TrafficSource};
 
 /// Whether a connection from this address is taken: [`gate::client_admitted`] in the router.
 pub type Admit = Arc<dyn Fn(&World, SocketAddr) -> bool + Send + Sync>;
@@ -69,6 +71,27 @@ pub trait Restarter: Send + Sync {
 pub trait RouteSource: Send + Sync {
     /// Every route, both families and every table, as the wire says it.
     fn routes(&self) -> Vec<openfeo_config::api::Route>;
+}
+
+/// Why the router did not do what was asked of a throttle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThrottleRefusal {
+    /// As many devices are throttled as the router holds.
+    Full,
+    /// The task that keeps the throttles is not there to answer.
+    Unavailable,
+}
+
+/// What a throttler answers, when it has.
+pub type Throttled<'a> = Pin<Box<dyn Future<Output = Result<(), ThrottleRefusal>> + Send + 'a>>;
+
+/// How a throttle is asked of the router; the router's task owns them (SPEC §7.5). Each
+/// answers once the change is kept and in the World.
+pub trait Throttler: Send + Sync {
+    /// Hold `mac` to `percent` of the line for `secs` seconds, or until lifted when 0.
+    fn throttle(&self, mac: MacAddr, percent: u8, secs: u32) -> Throttled<'_>;
+    /// Let `mac` go; one that is not held is let go all the same.
+    fn lift(&self, mac: MacAddr) -> Throttled<'_>;
 }
 
 /// What the API needs from the router.
@@ -109,6 +132,10 @@ pub struct ApiDeps {
     pub log: Arc<Ring>,
     /// Where the kernel's routes are read from.
     pub routes: Arc<dyn RouteSource>,
+    /// Where the per-device counters are read from.
+    pub traffic: Arc<dyn TrafficSource>,
+    /// How a throttle is asked of the router.
+    pub throttler: Arc<dyn Throttler>,
 }
 
 /// Bind and serve the API until a listener fails.
@@ -130,6 +157,7 @@ pub(crate) fn routes(shared: &Arc<server::Shared>) -> axum::Router<Arc<server::S
     use pb::diagnostics_service_server::DiagnosticsServiceServer;
     use pb::state_service_server::StateServiceServer;
     use pb::system_service_server::SystemServiceServer;
+    use pb::traffic_service_server::TrafficServiceServer;
 
     let grpc = grpc::Grpc::new(shared.clone());
     let auth = AuthServiceServer::new(grpc.clone()).max_decoding_message_size(limits::MAX_BODY);
@@ -137,7 +165,8 @@ pub(crate) fn routes(shared: &Arc<server::Shared>) -> axum::Router<Arc<server::S
     let state = StateServiceServer::new(grpc.clone()).max_decoding_message_size(limits::MAX_BODY);
     let system = SystemServiceServer::new(grpc.clone()).max_decoding_message_size(limits::MAX_BODY);
     let diagnostics =
-        DiagnosticsServiceServer::new(grpc).max_decoding_message_size(limits::MAX_BODY);
+        DiagnosticsServiceServer::new(grpc.clone()).max_decoding_message_size(limits::MAX_BODY);
+    let traffic = TrafficServiceServer::new(grpc).max_decoding_message_size(limits::MAX_BODY);
     http::routes()
         .route("/ws", axum::routing::get(ws::upgrade))
         .route_service(
@@ -162,6 +191,10 @@ pub(crate) fn routes(shared: &Arc<server::Shared>) -> axum::Router<Arc<server::S
                 DiagnosticsServiceServer::<grpc::Grpc>::NAME
             ),
             diagnostics,
+        )
+        .route_service(
+            &format!("/{}/{{*call}}", TrafficServiceServer::<grpc::Grpc>::NAME),
+            traffic,
         )
 }
 

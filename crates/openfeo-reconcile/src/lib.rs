@@ -23,6 +23,7 @@ pub mod slices;
 pub mod state;
 pub mod sysctl;
 pub mod time;
+pub mod traffic;
 pub mod wan;
 
 /// World fixtures for tests, this crate's and (with the `fixtures` feature) other crates'.

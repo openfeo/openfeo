@@ -48,6 +48,7 @@ wans:
     phase: WAN_PHASE_DOWN
     reason: no carrier
     phase_since_unix_ms: "1794296401000"
+    line: true
 lans:
   - name: lan0
     interface: br-lan0

@@ -1238,6 +1238,8 @@ fn world_from(cache: &Cache, config: &Config) -> World {
         addresses: Arc::new(std::collections::BTreeSet::new()),
         wan_status: Arc::new(std::collections::BTreeMap::new()),
         pending: None,
+        holds: Arc::new(BTreeMap::new()),
+        traffic_applied: openfeo_world::TrafficApplied::NotYet,
     }
 }
 

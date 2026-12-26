@@ -3,13 +3,30 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import { across, areaPath, BOTTOM, ceiling, height, HEIGHT, levels, linePath, plotWidth, TOP, type ChartMark, type ChartPoint, type ChartTick } from '../chart'
+import {
+  across,
+  areaPath,
+  BOTTOM,
+  ceiling,
+  height,
+  HEIGHT,
+  levels,
+  linePath,
+  plotWidth,
+  ruleHeight,
+  TOP,
+  type ChartMark,
+  type ChartPoint,
+  type ChartRule,
+  type ChartTick,
+} from '../chart'
 
 // Download and upload over time (ThroughputChart.md). It is given numbers and draws them:
 // unbroken runs of points, a gap between two runs left as a gap, straight segments, a scale
 // whose top is a round value so that it does not move with every sample, the values of the
-// moment in the legend, and dashed marks with a short label. The range choice goes in the
-// `range` slot, at the head's end.
+// moment in the legend, and dashed marks with a short label. A rule is a dashed level across
+// the plot (what the line can carry), drawn when it lies within the scale the data set. The
+// range choice goes in the `range` slot, at the head's end.
 const props = defineProps<{
   title: string
   /** What the picture is, for a reader who cannot see it. */
@@ -24,6 +41,8 @@ const props = defineProps<{
   now: { rx: string; tx: string }
   marks?: ChartMark[]
   ticks?: ChartTick[]
+  /** Levels across the plot; one outside the chart's scale is not drawn. */
+  rules?: ChartRule[]
   /** Said under the head when there is something to say of the picture as a whole. */
   note?: string
 }>()
@@ -85,6 +104,13 @@ const events = computed(() => {
     })
 })
 const along = computed(() => placed(props.ticks))
+const levelled = computed(() =>
+  (props.rules ?? []).flatMap((rule) => {
+    const y = ruleHeight(rule.value, top.value)
+    // The label sits on the line; one at the very top of the scale goes under it instead.
+    return y === undefined ? [] : [{ ...rule, y, textY: y - TOP < 14 ? y + 13 : y - 4 }]
+  }),
+)
 </script>
 
 <template>
@@ -106,6 +132,10 @@ const along = computed(() => placed(props.ticks))
         <g class="axis">
           <text v-for="line in grid" :key="line.level" class="ofo-chart__level" :x="edge + 6" :y="line.y" dominant-baseline="middle">{{ line.level }}</text>
           <text v-for="tick in along" :key="tick.at" class="ofo-chart__tick" :x="tick.x" :y="BOTTOM + 18" text-anchor="middle">{{ tick.label }}</text>
+        </g>
+        <g v-for="rule in levelled" :key="`${rule.value} ${rule.label}`" class="rule">
+          <line x1="0" :x2="edge" :y1="rule.y" :y2="rule.y" />
+          <text x="4" :y="rule.textY">{{ rule.label }}</text>
         </g>
         <path class="area rx" :d="area" />
         <path class="line rx" :d="path('rx')" />

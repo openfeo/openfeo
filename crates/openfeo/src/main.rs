@@ -17,6 +17,7 @@ mod dhcp6_server;
 mod dns;
 mod family;
 mod heartbeat;
+mod holds;
 mod identity;
 mod ipv6;
 mod panel_host;
@@ -27,6 +28,7 @@ mod router;
 mod routes;
 mod state;
 mod time;
+mod traffic;
 mod version;
 
 use openfeo_init::cmdline;

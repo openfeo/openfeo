@@ -3,7 +3,7 @@
 
 import { expect, test } from 'vitest'
 
-import { bytes, clock, countdown, duration, durationWords, hourMinute, portSpeed, rate, since } from '../src/model/format'
+import { bytes, clock, countdown, duration, durationWords, hourMinute, mbit, mbitExact, portSpeed, rate, since } from '../src/model/format'
 
 test('rates step by a thousand and keep one decimal', () => {
   expect(rate(941_200_000)).toEqual({ value: '941.2', unit: 'Mbit/s' })
@@ -110,3 +110,24 @@ test('bytes are said by thousands with one decimal', () => {
   expect(bytes(2_500_000_000_000_000n)).toBe('2500.0 TB')
 })
 
+
+test('a rate in a column of Mbit/s has one decimal, and nothing at all is 0', () => {
+  expect(mbit(412_600_000)).toBe('412.6')
+  expect(mbit(3_000_000)).toBe('3.0')
+  expect(mbit(1_234_560_000)).toBe('1234.6')
+  // Something too small to show is not nothing: 0.0, where a device moving nothing is 0.
+  expect(mbit(40_000)).toBe('0.0')
+  expect(mbit(0)).toBe('0')
+  expect([Number.NaN, -1, Number.POSITIVE_INFINITY].map(mbit)).toEqual(['—', '—', '—'])
+})
+
+test('a speed that was set is said in Mbit/s with the decimals it has, three at most', () => {
+  expect(mbitExact(900_000_000)).toBe('900')
+  expect(mbitExact(27_500_000)).toBe('27.5')
+  expect(mbitExact(18_500_000)).toBe('18.5')
+  expect(mbitExact(4_625_000)).toBe('4.625')
+  expect(mbitExact(64_000)).toBe('0.064')
+  expect(mbitExact(6_400)).toBe('0.006')
+  expect(mbitExact(0)).toBe('0')
+  expect([Number.NaN, -1, Number.POSITIVE_INFINITY].map(mbitExact)).toEqual(['—', '—', '—'])
+})

@@ -17,8 +17,11 @@ use openfeo_config::api::{
     LogsRequest, LogsResponse, Request, Route, RouteKind, client_msg, request, server_msg,
 };
 use openfeo_config::events::Event;
-use openfeo_config::state::{AddressOrigin, ConfigEffectKind, State, WanKind, WanPhase, WanState};
-use openfeo_config::{Config, Lan, LanDhcp, PppoeWan, StaticLease, wan};
+use openfeo_config::state::{
+    AddressOrigin, ConfigEffectKind, DeviceTraffic, State, Throttle, ThrottleIdle, Traffic,
+    WanKind, WanPhase, WanState,
+};
+use openfeo_config::{Config, Lan, LanDhcp, PortForward, PppoeWan, Shaping, StaticLease, wan};
 use openfeo_harness::apiclient::{Api, Ws};
 use openfeo_harness::daemons;
 use openfeo_harness::lab::{BOOT_TIMEOUT, ISP_HTTP_BODY, Lab};
@@ -27,6 +30,7 @@ use openfeo_harness::lines::{Cursor, Regex};
 use openfeo_harness::qmp::Qmp;
 use openfeo_harness::sandbox;
 use openfeo_harness::scenario::{Scenario, run_all};
+use openfeo_harness::traffic::{self, Measured};
 use openfeo_harness::web;
 use serde_json::json;
 
@@ -227,7 +231,1204 @@ const SCENARIOS: &[Scenario] = &[
         name: "the_panel_changes_the_settings_and_restarts_the_router",
         run: the_panel_changes_the_settings_and_restarts_the_router,
     },
+    Scenario {
+        name: "the_routers_kernel_takes_the_traffic_tables",
+        run: the_routers_kernel_takes_the_traffic_tables,
+    },
+    Scenario {
+        name: "a_device_moving_through_the_wan_is_counted_and_one_at_home_is_not",
+        run: a_device_moving_through_the_wan_is_counted_and_one_at_home_is_not,
+    },
+    Scenario {
+        name: "a_throttle_holds_a_device_both_ways_and_a_lift_frees_it",
+        run: a_throttle_holds_a_device_both_ways_and_a_lift_frees_it,
+    },
+    Scenario {
+        name: "a_new_firewall_leaves_a_held_device_held",
+        run: a_new_firewall_leaves_a_held_device_held,
+    },
+    Scenario {
+        name: "a_throttle_for_seconds_ends_by_itself",
+        run: a_throttle_for_seconds_ends_by_itself,
+    },
+    Scenario {
+        name: "a_permanent_throttle_outlives_a_restart",
+        run: a_permanent_throttle_outlives_a_restart,
+    },
+    Scenario {
+        name: "a_line_speed_taken_out_idles_the_throttle_and_put_back_restores_it",
+        run: a_line_speed_taken_out_idles_the_throttle_and_put_back_restores_it,
+    },
+    Scenario {
+        name: "the_smallest_cap_still_passes",
+        run: the_smallest_cap_still_passes,
+    },
+    Scenario {
+        name: "one_cap_holds_ipv4_and_ipv6_together",
+        run: one_cap_holds_ipv4_and_ipv6_together,
+    },
+    Scenario {
+        name: "a_throttle_holds_over_pppoe",
+        run: a_throttle_holds_over_pppoe,
+    },
+    Scenario {
+        name: "a_tagged_lan_and_a_second_lan_are_counted_and_capped",
+        run: a_tagged_lan_and_a_second_lan_are_counted_and_capped,
+    },
+    Scenario {
+        name: "the_javascript_client_reads_traffic_and_throttles_from_the_lan",
+        run: the_javascript_client_reads_traffic_and_throttles_from_the_lan,
+    },
+    Scenario {
+        name: "the_panel_shows_who_is_using_the_line_in_a_browser",
+        run: the_panel_shows_who_is_using_the_line_in_a_browser,
+    },
 ];
+
+// --- who is using the line (M4 part 4a, SPEC §7.5) -------------------------------------------
+
+/// The two traffic tables as the router generates them, on the router's own kernel: the
+/// applier says it made them with nobody held, no pass of it failed, and the state names no
+/// `traffic` among what is unhealthy. The sandbox suite holds the same tables to whatever
+/// kernel the host has; this is the one the image is built with.
+fn the_routers_kernel_takes_the_traffic_tables(lab: &mut Lab) -> anyhow::Result<()> {
+    let (api, token, _wan) = boot_claimed(lab)?;
+    let console = lab.console()?;
+    console.wait_for(
+        &mut Cursor::default(),
+        &re(r"openfeo: traffic: tables applied, 0 held"),
+        BOOT_TIMEOUT,
+    )?;
+    ensure!(
+        console.count(&re(r"apply traffic failed")) == 0,
+        "a pass of the traffic applier failed"
+    );
+    let system = api.grpc_state(&token)?.system.context("no system")?;
+    ensure!(
+        !system.unhealthy.iter().any(|name| name == "traffic"),
+        "traffic is unhealthy: {:?}",
+        system.unhealthy
+    );
+    ensure!(system.healthy, "unhealthy: {:?}", system.unhealthy);
+    no_task_failed(lab)
+}
+
+/// The lab's line: 40 Mbit/s down and 8 up, in kbit/s as the config has them.
+const LINE_KBIT: (u32, u32) = (40_000, 8_000);
+/// The share the scenarios hold a device to, and what it comes to of that line, down and up.
+const SHARE: u32 = 25;
+const CAPS_BPS: (u64, u64) = (10_000_000, 2_000_000);
+const CAPS_MBIT: (f64, f64) = (10.0, 2.0);
+/// What a transfer is offered at, down and up: under the line and over the caps.
+const OFFERED_MBIT: (u32, u32) = (30, 6);
+/// How long a transfer that is judged runs, and how many of its first seconds are not judged.
+const FLOW_SECS: u32 = 12;
+const SETTLING: usize = 3;
+/// The ISP side's end of every transfer.
+const TRAFFIC_PORT: u16 = 5201;
+const ISP_TRAFFIC: &str = "203.0.113.1:5201";
+const ISP_TRAFFIC6: &str = "[2001:db8:ffff::1]:5201";
+const RULESET_APPLIED: &str = r"openfeo: ruleset applied: ";
+
+/// A router with a line to share and two hosts on `lan0`.
+struct Line {
+    api: Api,
+    token: String,
+    ws: Ws,
+    /// The LAN host's hardware address (192.168.1.2, the lab's `lan0` namespace).
+    first: String,
+    /// The second host's (192.168.1.3, the lab's `lan1` namespace on the router's `p3`).
+    second: String,
+    /// The ISP side's end; it stops when the line goes.
+    _isp: daemons::Daemon,
+}
+
+/// `config` with the first WAN's line speed said in both directions.
+fn line_speed(config: &Config, down_kbit: u32, up_kbit: u32) -> Config {
+    let mut with = config.clone();
+    if let Some(wan) = with.wans.first_mut() {
+        wan.shaping = Some(Shaping {
+            download_kbit: Some(down_kbit),
+            upload_kbit: Some(up_kbit),
+        });
+    }
+    with
+}
+
+/// Change the running config by `edit`: one apply, and its confirm.
+fn changed(ws: &mut Ws, edit: impl FnOnce(&mut Config)) -> anyhow::Result<()> {
+    let view = ws.config()?;
+    let mut config = view.config.context("no config")?;
+    edit(&mut config);
+    applied(ws, &config, &view.tag, false, 10)?;
+    ws.confirm()?
+        .map_err(|error| anyhow::anyhow!("the confirm was refused: {error:?}"))
+}
+
+/// The line's speed set, by an apply and a confirm.
+fn with_line(ws: &mut Ws, (down_kbit, up_kbit): (u32, u32)) -> anyhow::Result<()> {
+    changed(ws, |config| {
+        *config = line_speed(config, down_kbit, up_kbit);
+    })
+}
+
+/// Boot the DHCP fixture with a second host: the password set, the ISP side's end of the
+/// transfers listening, `p3` put in `lan0` beside `p2` (and the line's speed said, if one is
+/// given) by one apply and its confirm, and the lab's `lan1` namespace placed on `lan0`'s
+/// subnet by hand.
+fn boot_hosts(lab: &mut Lab, line: Option<(u32, u32)>) -> anyhow::Result<Line> {
+    lab.add_lan1()?;
+    let (api, token, _wan) = boot_claimed(lab)?;
+    let isp = traffic::serve(&lab.isp0, TRAFFIC_PORT)?;
+    let mut ws = api.ws_with(&token)?;
+    changed(&mut ws, |config| {
+        if let Some(lan) = config.lans.first_mut() {
+            lan.ports.push("p3".to_owned());
+        }
+        if let Some((down_kbit, up_kbit)) = line {
+            *config = line_speed(config, down_kbit, up_kbit);
+        }
+    })?;
+    let second = lab.lan1.as_ref().context("the lab has no lan1")?;
+    Lab::host(second, "lan1", "192.168.1.3/24", "192.168.1.1")?;
+    Ok(Line {
+        first: traffic::mac_of(&lab.lan0, "lan0")?,
+        second: traffic::mac_of(second, "lan1")?,
+        api,
+        token,
+        ws,
+        _isp: isp,
+    })
+}
+
+/// [`boot_hosts`] with the lab's line.
+fn boot_line(lab: &mut Lab) -> anyhow::Result<Line> {
+    boot_hosts(lab, Some(LINE_KBIT))
+}
+
+/// The lab's second host.
+fn second_host(lab: &Lab) -> anyhow::Result<&openfeo_harness::netns::NetNs> {
+    lab.lan1.as_ref().context("the lab has no lan1")
+}
+
+/// A transfer the router holds: within 15% of the cap, over the seconds that are judged.
+fn held(what: &str, measured: &Measured, cap_mbit: f64) -> anyhow::Result<()> {
+    let rate = measured.mbit_after(SETTLING);
+    eprintln!(
+        "traffic: {what}: {rate:.2} Mbit/s against a cap of {cap_mbit} ({:?})",
+        measured.per_sec
+    );
+    ensure!(
+        (rate - cap_mbit).abs() <= cap_mbit * 0.15,
+        "{what} is not held: {rate:.2} Mbit/s against a cap of {cap_mbit}: {:?}",
+        measured.per_sec
+    );
+    Ok(())
+}
+
+/// A transfer the router does not hold: above twice the cap.
+fn not_held(what: &str, measured: &Measured, cap_mbit: f64) -> anyhow::Result<()> {
+    let rate = measured.mbit_after(SETTLING);
+    eprintln!(
+        "traffic: {what}: {rate:.2} Mbit/s, not held to {cap_mbit} ({:?})",
+        measured.per_sec
+    );
+    ensure!(
+        rate > cap_mbit * 2.0,
+        "{what} is held: {rate:.2} Mbit/s against a cap of {cap_mbit}: {:?}",
+        measured.per_sec
+    );
+    Ok(())
+}
+
+/// A pull from the ISP by a host in `ns`, offered as every judged pull is.
+fn pull_of(ns: &openfeo_harness::netns::NetNs) -> anyhow::Result<traffic::Flow> {
+    traffic::pull(ns, ISP_TRAFFIC.parse()?, OFFERED_MBIT.0, FLOW_SECS)
+}
+
+/// A push to the ISP by a host in `ns`, offered as every judged push is.
+fn push_of(ns: &openfeo_harness::netns::NetNs) -> anyhow::Result<traffic::Flow> {
+    traffic::push(ns, ISP_TRAFFIC.parse()?, OFFERED_MBIT.1, FLOW_SECS)
+}
+
+/// The throttle of `mac` in a state, if it has one.
+fn throttle_of<'a>(state: &'a State, mac: &str) -> Option<&'a Throttle> {
+    state.throttles.iter().find(|throttle| throttle.mac == mac)
+}
+
+/// A throttle in force: the share asked, the caps in the kernel, and nothing idle about it.
+fn in_force(throttle: &Throttle, percent: u32, caps_bps: (u64, u64)) -> bool {
+    throttle.percent == percent
+        && throttle.idle() == ThrottleIdle::Unspecified
+        && (throttle.down_bps, throttle.up_bps) == caps_bps
+}
+
+/// Hold a device, and take a refusal, or a throttle that is not in force, for a failure of
+/// the scenario.
+fn hold(
+    ws: &mut Ws,
+    mac: &str,
+    percent: u32,
+    secs: u32,
+    caps_bps: (u64, u64),
+) -> anyhow::Result<Throttle> {
+    let throttle = ws
+        .throttle(mac, percent, secs)?
+        .map_err(|error| anyhow::anyhow!("the throttle was refused: {error:?}"))?;
+    ensure!(
+        throttle.mac == mac && in_force(&throttle, percent, caps_bps),
+        "the throttle is not in force as asked: {throttle:?}"
+    );
+    Ok(throttle)
+}
+
+/// Ask for the state until `wanted` holds of it.
+fn state_becomes(
+    ws: &mut Ws,
+    what: &str,
+    wanted: impl Fn(&State) -> bool,
+) -> anyhow::Result<State> {
+    let deadline = Instant::now() + SOON;
+    loop {
+        let state = ws.request_state()?;
+        if wanted(&state) {
+            return Ok(state);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "the state never showed {what}: its throttles are {:?}",
+            state.throttles
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A device's row in a read, if it has one.
+fn row<'a>(read: &'a Traffic, mac: &str) -> Option<&'a DeviceTraffic> {
+    read.devices.iter().find(|device| device.mac == mac)
+}
+
+/// A device's totals in a read, down and up: nothing, for one never seen.
+fn totals(read: &Traffic, mac: &str) -> (u64, u64) {
+    row(read, mac).map_or((0, 0), |device| (device.down_bytes, device.up_bytes))
+}
+
+/// Every push on `traffic` from now until `until`.
+fn pushes_until(pushes: &mut Ws, until: Instant) -> anyhow::Result<Vec<Traffic>> {
+    let mut reads = Vec::new();
+    while Instant::now() < until {
+        reads.push(pushes.traffic_push(SOON)?);
+    }
+    Ok(reads)
+}
+
+/// The newest push once these devices' totals have stood still for two pushes running,
+/// counted from now: what the socket was sent before is read past first.
+fn at_rest(pushes: &mut Ws, macs: &[&str]) -> anyhow::Result<Traffic> {
+    while pushes.traffic_push(Duration::from_millis(5)).is_ok() {}
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = pushes.traffic_push(SOON)?;
+    let mut still = 0;
+    loop {
+        let next = pushes.traffic_push(SOON)?;
+        if macs
+            .iter()
+            .all(|mac| totals(&next, mac) == totals(&last, mac))
+        {
+            still += 1;
+        } else {
+            still = 0;
+        }
+        last = next;
+        if still >= 2 {
+            return Ok(last);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "the totals never stood still: {last:?}"
+        );
+    }
+}
+
+/// `counted` is within a tenth of what the receiving end `measured`.
+fn within_a_tenth(what: &str, counted: u64, measured: u64) -> anyhow::Result<()> {
+    eprintln!("traffic: {what}: the router counted {counted} bytes, the receiver {measured}");
+    ensure!(
+        measured > 0 && counted.abs_diff(measured) * 10 <= measured,
+        "{what}: the router counted {counted} bytes and the receiving end {measured}"
+    );
+    Ok(())
+}
+
+/// Each push of `during`: the device on `lan0`, totals that never fall and do rise both ways,
+/// and the moment it was last seen following them, never ahead of the read it is in.
+fn rises_in_every_push(during: &[Traffic], mac: &str) -> anyhow::Result<()> {
+    let seen: Vec<(u64, &DeviceTraffic)> = during
+        .iter()
+        .filter_map(|read| Some((read.monotonic_ms, row(read, mac)?)))
+        .collect();
+    ensure!(seen.len() >= 8, "the device was in {} pushes", seen.len());
+    ensure!(
+        seen.iter().all(|(_, device)| device.lan == "lan0"),
+        "the device is not on lan0 throughout: {seen:?}"
+    );
+    for (what, pick) in [
+        (
+            "down",
+            (|device| device.down_bytes) as fn(&DeviceTraffic) -> u64,
+        ),
+        ("up", |device| device.up_bytes),
+        ("last seen", |device| {
+            device.seen_monotonic_ms.unwrap_or_default()
+        }),
+    ] {
+        let values: Vec<u64> = seen.iter().map(|(_, device)| pick(device)).collect();
+        ensure!(
+            values.windows(2).all(|pair| pair[0] <= pair[1]) && values.first() < values.last(),
+            "{what} does not rise: {values:?}"
+        );
+    }
+    ensure!(
+        seen.iter()
+            .all(|(read_at, device)| device.seen_monotonic_ms.is_some_and(|at| at <= *read_at)),
+        "a device was seen after the read it is in: {seen:?}"
+    );
+    Ok(())
+}
+
+/// The reads of one stretch are about a second apart.
+fn a_second_apart(reads: &[Traffic]) -> anyhow::Result<()> {
+    let apart: Vec<u64> = reads
+        .windows(2)
+        .map(|pair| pair[1].monotonic_ms.saturating_sub(pair[0].monotonic_ms))
+        .collect();
+    ensure!(
+        !apart.is_empty() && apart.iter().all(|ms| (500..=2_500).contains(ms)),
+        "the pushes are not about a second apart: {apart:?}"
+    );
+    Ok(())
+}
+
+/// At home: the second host reads the router's own page and moves a megabyte to and from its
+/// neighbour. Nothing of it went through the WAN, and nothing of it is counted for either.
+fn nothing_at_home_is_counted(
+    lab: &Lab,
+    line: &Line,
+    pushes: &mut Ws,
+    before: &Traffic,
+) -> anyhow::Result<()> {
+    let both = [line.first.as_str(), line.second.as_str()];
+    let second = second_host(lab)?;
+    let page = Api::on(second, ROUTER.parse::<SocketAddr>()?, HOST).get("/", None)?;
+    ensure!(page.status == 200, "the router's page: {}", page.status);
+    let _home = traffic::serve(&lab.lan0, TRAFFIC_PORT)?;
+    let neighbour: SocketAddr = "192.168.1.2:5201".parse()?;
+    let fetched = traffic::pull(second, neighbour, 8, 1)?.finish()?;
+    let sent = traffic::push(second, neighbour, 8, 1)?.finish()?;
+    ensure!(
+        fetched.total > 900_000 && sent.total > 900_000,
+        "the neighbours moved {} and {} bytes",
+        fetched.total,
+        sent.total
+    );
+    let after_home = at_rest(pushes, &both)?;
+    for mac in both {
+        ensure!(
+            totals(&after_home, mac) == totals(before, mac),
+            "{mac} was counted at home: {:?} then {:?}",
+            totals(before, mac),
+            totals(&after_home, mac)
+        );
+    }
+    ensure!(
+        totals(&after_home, &line.second) == (0, 0),
+        "the second host has totals: {:?}",
+        row(&after_home, &line.second)
+    );
+    Ok(())
+}
+
+/// SPEC §7.5, §10: a device that moves something through the WAN is on the topic `traffic`
+/// each second with its LAN's name and totals that rise as it moves, both ways, and the
+/// totals are what the receiving ends counted, to a tenth. `GetTraffic` says the same on the
+/// socket and over gRPC. What a device moves at home (to the router itself, and to its
+/// neighbour on the same LAN) is counted for neither of them.
+fn a_device_moving_through_the_wan_is_counted_and_one_at_home_is_not(
+    lab: &mut Lab,
+) -> anyhow::Result<()> {
+    let mut line = boot_line(lab)?;
+    let isp: SocketAddr = ISP_TRAFFIC.parse()?;
+    let both = [line.first.as_str(), line.second.as_str()];
+    let mut pushes = line.api.ws_with(&line.token)?;
+    let start = at_rest(&mut pushes, &both)?;
+
+    // Down, then up: each direction's total is held to what its own transfer moved.
+    let secs = 6;
+    let pull = traffic::pull(&lab.lan0, isp, OFFERED_MBIT.0, secs)?;
+    let mut during = pushes_until(&mut pushes, Instant::now() + Duration::from_secs(6))?;
+    a_second_apart(&during)?;
+    let pulled = pull.finish()?;
+    eprintln!(
+        "traffic: while pulling, each second's totals: {:?}",
+        during
+            .iter()
+            .map(|read| totals(read, &line.first))
+            .collect::<Vec<_>>()
+    );
+    let after_pull = at_rest(&mut pushes, &both)?;
+    within_a_tenth(
+        "the pull",
+        totals(&after_pull, &line.first).0 - totals(&start, &line.first).0,
+        pulled.total,
+    )?;
+    let push = traffic::push(&lab.lan0, isp, OFFERED_MBIT.1, secs)?;
+    let while_pushing = pushes_until(&mut pushes, Instant::now() + Duration::from_secs(6))?;
+    a_second_apart(&while_pushing)?;
+    during.extend(while_pushing);
+    let uploaded = push.finish()?;
+    let after_push = at_rest(&mut pushes, &both)?;
+    within_a_tenth(
+        "the push",
+        totals(&after_push, &line.first).1 - totals(&after_pull, &line.first).1,
+        uploaded.total,
+    )?;
+
+    rises_in_every_push(&during, &line.first)?;
+
+    // The same read, asked for both ways.
+    let rest = row(&after_push, &line.first).context("the device left the read")?;
+    let asked = line.ws.traffic()?.context("no read to ask for")?;
+    ensure!(
+        row(&asked, &line.first) == Some(rest),
+        "GetTraffic has {:?}, the topic {rest:?}",
+        row(&asked, &line.first)
+    );
+    let over_grpc = line
+        .api
+        .grpc_traffic(Some(&line.token))?
+        .map_err(|status| anyhow::anyhow!("GetTraffic over gRPC: {status}"))?
+        .context("no read over gRPC")?;
+    ensure!(
+        row(&over_grpc, &line.first) == Some(rest),
+        "gRPC has {:?}, the topic {rest:?}",
+        row(&over_grpc, &line.first)
+    );
+    let stranger = line.api.grpc_traffic(None)?;
+    ensure!(
+        stranger
+            .as_ref()
+            .is_err_and(|status| status.code() == tonic::Code::Unauthenticated),
+        "a read with no session: {stranger:?}"
+    );
+
+    nothing_at_home_is_counted(lab, &line, &mut pushes, &after_push)?;
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// A field of an event; empty for one it does not have.
+fn field(event: &Event, name: &str) -> String {
+    event.fields.get(name).cloned().unwrap_or_default()
+}
+
+/// The line with no carrier, and so no default route, is still the line: the throttle stays
+/// in force with its caps, and the device is held when the carrier is back.
+fn held_across_a_lost_carrier(lab: &Lab, line: &Line) -> anyhow::Result<()> {
+    let mut states = line.api.ws_with(&line.token)?;
+    states.subscribe("state", 0)?;
+    let mut qmp = lab.qmp()?;
+    qmp.set_link("p0", false)?;
+    let down = states.state_where(SOON, |state| {
+        state
+            .wans
+            .first()
+            .is_some_and(|wan| wan.phase() == WanPhase::Down)
+    })?;
+    ensure!(
+        throttle_of(&down, &line.first).is_some_and(|throttle| in_force(throttle, SHARE, CAPS_BPS)),
+        "with the WAN down the throttle is {:?}",
+        down.throttles
+    );
+    ensure!(
+        down.wans.first().is_some_and(|wan| wan.line),
+        "the WAN is not the line while it is down: {:?}",
+        down.wans
+    );
+    qmp.set_link("p0", true)?;
+    states.state_where(Duration::from_secs(60), |state| {
+        state
+            .wans
+            .first()
+            .is_some_and(|wan| wan.phase() == WanPhase::Up)
+    })?;
+    held(
+        "the pull after the carrier came back",
+        &pull_of(&lab.lan0)?.finish()?,
+        CAPS_MBIT.0,
+    )?;
+    Ok(())
+}
+
+/// A lift: the event and the console say who asked, the state has no throttle, and a pull
+/// is free.
+fn a_lift_frees_it(
+    lab: &Lab,
+    line: &mut Line,
+    events: &mut Ws,
+    cur: &mut Cursor,
+) -> anyhow::Result<()> {
+    line.ws
+        .lift(&line.first)?
+        .map_err(|error| anyhow::anyhow!("the lift was refused: {error:?}"))?;
+    let lifted = events.event(SOON, "traffic.lifted")?;
+    ensure!(
+        (field(&lifted, "mac"), field(&lifted, "why")) == (line.first.clone(), "asked".to_owned()),
+        "{lifted:?}"
+    );
+    lab.console()?.wait_for(
+        cur,
+        &re(&format!(
+            r"openfeo: traffic: lift of {} asked from 192\.168\.1\.2$",
+            line.first
+        )),
+        SOON,
+    )?;
+    ensure!(
+        line.ws.request_state()?.throttles.is_empty(),
+        "a lifted throttle is in the state"
+    );
+    not_held(
+        "the pull after the lift",
+        &pull_of(&lab.lan0)?.finish()?,
+        CAPS_MBIT.0,
+    )?;
+    Ok(())
+}
+
+/// SPEC §7.5: a throttle needs a line whose speed is said. With one, a device held to a
+/// quarter of it is held both ways at once, and its neighbour is not; the answer, the state,
+/// the event and the console all say so. The line is still the line with its carrier gone,
+/// and the device is held when it is back. A lift frees it.
+fn a_throttle_holds_a_device_both_ways_and_a_lift_frees_it(lab: &mut Lab) -> anyhow::Result<()> {
+    let mut line = boot_hosts(lab, None)?;
+    let said = refused(
+        line.ws.throttle(&line.first, SHARE, 3600)?,
+        ErrorCode::FailedPrecondition,
+    )?;
+    ensure!(
+        said.message == "the line's speed is not set in both directions",
+        "{said:?}"
+    );
+    ensure!(
+        line.ws.request_state()?.throttles.is_empty(),
+        "a refused throttle is in the state"
+    );
+    with_line(&mut line.ws, LINE_KBIT)?;
+
+    let mut events = line.api.ws_with(&line.token)?;
+    events.subscribe("events", 0)?;
+    let mut cur = Cursor::default();
+    let answer = hold(&mut line.ws, &line.first, SHARE, 3600, CAPS_BPS)?;
+    let throttled = events.event(SOON, "traffic.throttled")?;
+    ensure!(
+        (
+            field(&throttled, "mac"),
+            field(&throttled, "percent"),
+            field(&throttled, "secs")
+        ) == (line.first.clone(), "25".to_owned(), "3600".to_owned()),
+        "{throttled:?}"
+    );
+    // An hour on, by the clock the event was stamped on a moment later.
+    let ends = answer.ends_uptime_ms.context("a throttle with no end")?;
+    ensure!(
+        (3_590_000..=3_600_000).contains(&ends.saturating_sub(throttled.uptime_ms)),
+        "the throttle ends at {ends} ms, asked at about {} ms",
+        throttled.uptime_ms
+    );
+    let state = line.ws.request_state()?;
+    ensure!(
+        throttle_of(&state, &line.first) == Some(&answer) && state.throttles.len() == 1,
+        "the state has {:?}, the answer was {answer:?}",
+        state.throttles
+    );
+    lab.console()?.wait_for(
+        &mut cur,
+        &re(&format!(
+            r"openfeo: traffic: throttle of {} to 25% for 3600 s asked from 192\.168\.1\.2$",
+            line.first
+        )),
+        SOON,
+    )?;
+
+    // Both ways at once, and the neighbour beside it.
+    let second = second_host(lab)?;
+    let (pull, push, beside) = (pull_of(&lab.lan0)?, push_of(&lab.lan0)?, pull_of(second)?);
+    held("the held device's pull", &pull.finish()?, CAPS_MBIT.0)?;
+    held("the held device's push", &push.finish()?, CAPS_MBIT.1)?;
+    not_held("its neighbour's pull", &beside.finish()?, CAPS_MBIT.0)?;
+
+    held_across_a_lost_carrier(lab, &line)?;
+    a_lift_frees_it(lab, &mut line, &mut events, &mut cur)?;
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// SPEC §7.5: the traffic tables are beside the firewall's, not in it. A firewall replaced in
+/// the middle of a held device's transfer (a port forward added) leaves the device held for
+/// every second of it, and no total goes back.
+fn a_new_firewall_leaves_a_held_device_held(lab: &mut Lab) -> anyhow::Result<()> {
+    let mut line = boot_line(lab)?;
+    hold(&mut line.ws, &line.first, SHARE, 0, CAPS_BPS)?;
+    let mut pushes = line.api.ws_with(&line.token)?;
+    pushes.traffic_push(SOON)?;
+    let rulesets = lab.console()?.count(&re(RULESET_APPLIED));
+
+    let secs = 20;
+    let pull = traffic::pull(&lab.lan0, ISP_TRAFFIC.parse()?, OFFERED_MBIT.0, secs)?;
+    let started = Instant::now();
+    let mut during = pushes_until(&mut pushes, started + Duration::from_secs(8))?;
+    changed(&mut line.ws, |config| {
+        config
+            .firewall
+            .get_or_insert_with(Default::default)
+            .port_forwards
+            .push(PortForward {
+                name: "second".to_owned(),
+                proto: "tcp".to_owned(),
+                port: 2223,
+                to: "192.168.1.2".to_owned(),
+                to_port: 8080,
+                ..Default::default()
+            });
+    })?;
+    let deadline = Instant::now() + SOON;
+    while lab.console()?.count(&re(RULESET_APPLIED)) <= rulesets {
+        ensure!(Instant::now() < deadline, "no new ruleset was applied");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let replaced_after = started.elapsed();
+    ensure!(
+        replaced_after < Duration::from_secs(16),
+        "the firewall was replaced {replaced_after:?} into a transfer of {secs} s"
+    );
+    during.extend(pushes_until(
+        &mut pushes,
+        started + Duration::from_secs(u64::from(secs)),
+    )?);
+    let pulled = pull.finish()?;
+    eprintln!("traffic: the firewall was replaced {replaced_after:?} into the pull");
+    held("the pull across a new firewall", &pulled, CAPS_MBIT.0)?;
+    let judged = pulled.per_sec.get(SETTLING..).unwrap_or_default();
+    ensure!(
+        judged.iter().all(|bytes| *bytes < 2 * 1_250_000),
+        "a second of the pull was not held: {:?}",
+        pulled.per_sec
+    );
+    let down: Vec<u64> = during
+        .iter()
+        .map(|read| totals(read, &line.first).0)
+        .collect();
+    ensure!(
+        down.windows(2).all(|pair| pair[0] <= pair[1]) && down.first() < down.last(),
+        "a total went back across the new firewall: {down:?}"
+    );
+    let state = line.ws.request_state()?;
+    ensure!(
+        throttle_of(&state, &line.first)
+            .is_some_and(|throttle| in_force(throttle, SHARE, CAPS_BPS)),
+        "after the new firewall the throttle is {:?}",
+        state.throttles
+    );
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// SPEC §7.5: a throttle given ten seconds ends by itself, and says so.
+fn a_throttle_for_seconds_ends_by_itself(lab: &mut Lab) -> anyhow::Result<()> {
+    let mut line = boot_line(lab)?;
+    let mut events = line.api.ws_with(&line.token)?;
+    events.subscribe("events", 0)?;
+    let mut cur = Cursor::default();
+    hold(&mut line.ws, &line.first, SHARE, 10, CAPS_BPS)?;
+    let asked = Instant::now();
+    let lifted = events.event(Duration::from_secs(15), "traffic.lifted")?;
+    let lasted = asked.elapsed();
+    eprintln!("traffic: a throttle for 10 s ran out after {lasted:?}");
+    ensure!(
+        lifted.fields.get("mac") == Some(&line.first)
+            && lifted.fields.get("why").map(String::as_str) == Some("ran out"),
+        "{lifted:?}"
+    );
+    ensure!(
+        lasted >= Duration::from_secs(9),
+        "a throttle for 10 s ended after {lasted:?}"
+    );
+    lab.console()?.wait_for(
+        &mut cur,
+        &re(&format!(
+            "openfeo: traffic: throttle of {} ran out$",
+            line.first
+        )),
+        SOON,
+    )?;
+    ensure!(
+        line.ws.request_state()?.throttles.is_empty(),
+        "a throttle that ran out is in the state"
+    );
+    not_held(
+        "the pull after the throttle ran out",
+        &pull_of(&lab.lan0)?.finish()?,
+        CAPS_MBIT.0,
+    )?;
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// SPEC §7.5: a throttle with no end is kept in a file of its own, and a restart finds it
+/// there: the device is held again before anyone has logged in.
+fn a_permanent_throttle_outlives_a_restart(lab: &mut Lab) -> anyhow::Result<()> {
+    let mut line = boot_line(lab)?;
+    let before = hold(&mut line.ws, &line.first, SHARE, 0, CAPS_BPS)?;
+    ensure!(
+        before.ends_uptime_ms.is_none(),
+        "a throttle until lifted has an end: {before:?}"
+    );
+    let listening = lab.console()?.count(&re(LISTENING));
+    let mut cur = Cursor::default();
+    restart_asked(&mut line.ws)?;
+    lab.console()?
+        .wait_for(&mut cur, &re(REBOOT_REQUESTED), SOON)
+        .context("PID 1 was not asked to restart")?;
+    wait_listening_again(lab, listening)?;
+
+    let token = line.api.login(PASSWORD)?;
+    let mut ws = line.api.ws_with(&token)?;
+    ws.subscribe("state", 0)?;
+    let after = ws
+        .state_where(BOOT_TIMEOUT, |state| {
+            state
+                .wans
+                .first()
+                .is_some_and(|wan| wan.phase() == WanPhase::Up)
+                && throttle_of(state, &line.first)
+                    .is_some_and(|throttle| in_force(throttle, SHARE, CAPS_BPS))
+        })
+        .context("the throttle did not come back in force")?;
+    ensure!(
+        throttle_of(&after, &line.first) == Some(&before) && after.throttles.len() == 1,
+        "the throttle came back as {:?}, and was {before:?}",
+        after.throttles
+    );
+    held(
+        "the pull after a restart",
+        &pull_of(&lab.lan0)?.finish()?,
+        CAPS_MBIT.0,
+    )?;
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// SPEC §7.5: a share of a line whose speed nobody has said is a share of nothing. With the
+/// speeds taken out the throttle stays, says why it is idle, and holds nobody; put back, it
+/// is in force again.
+fn a_line_speed_taken_out_idles_the_throttle_and_put_back_restores_it(
+    lab: &mut Lab,
+) -> anyhow::Result<()> {
+    let mut line = boot_line(lab)?;
+    hold(&mut line.ws, &line.first, SHARE, 0, CAPS_BPS)?;
+    changed(&mut line.ws, |config| {
+        if let Some(wan) = config.wans.first_mut() {
+            wan.shaping = None;
+        }
+    })?;
+    let idle = state_becomes(&mut line.ws, "an idle throttle", |state| {
+        throttle_of(state, &line.first)
+            .is_some_and(|throttle| throttle.idle() == ThrottleIdle::NoLineSpeed)
+    })?;
+    let throttle = throttle_of(&idle, &line.first).context("no throttle")?;
+    ensure!(
+        (throttle.percent, throttle.down_bps, throttle.up_bps) == (SHARE, 0, 0),
+        "idle, the throttle is {throttle:?}"
+    );
+    not_held(
+        "the pull with no line speed",
+        &pull_of(&lab.lan0)?.finish()?,
+        CAPS_MBIT.0,
+    )?;
+    with_line(&mut line.ws, LINE_KBIT)?;
+    state_becomes(&mut line.ws, "the throttle in force again", |state| {
+        throttle_of(state, &line.first).is_some_and(|throttle| in_force(throttle, SHARE, CAPS_BPS))
+    })?;
+    held(
+        "the pull with the line speed back",
+        &pull_of(&lab.lan0)?.finish()?,
+        CAPS_MBIT.0,
+    )?;
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// SPEC §7.5: the smallest cap there can be (a tenth of a line of 1 Mbit/s: 12,500 bytes a
+/// second) still lets a connection through, and still holds it.
+fn the_smallest_cap_still_passes(lab: &mut Lab) -> anyhow::Result<()> {
+    let mut line = boot_hosts(lab, Some((1_000, 1_000)))?;
+    hold(&mut line.ws, &line.first, 10, 0, (100_000, 100_000))?;
+    let pulled = traffic::pull(&lab.lan0, ISP_TRAFFIC.parse()?, 1, FLOW_SECS)?.finish()?;
+    let moved: u64 = pulled
+        .per_sec
+        .get(SETTLING..)
+        .unwrap_or_default()
+        .iter()
+        .sum();
+    let rate = pulled.mbit_after(SETTLING);
+    eprintln!(
+        "traffic: the smallest cap: {moved} bytes in 9 s, {rate:.3} Mbit/s against 0.1 ({:?})",
+        pulled.per_sec
+    );
+    ensure!(
+        moved > 60_000,
+        "the smallest cap passed {moved} bytes in 9 s: {:?}",
+        pulled.per_sec
+    );
+    ensure!(
+        rate < 0.2,
+        "the smallest cap did not hold: {rate:.3} Mbit/s: {:?}",
+        pulled.per_sec
+    );
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// SPEC §7.5: a device is its hardware address, whichever protocol it speaks. Held, what it
+/// pulls over IPv4 and over IPv6 at once comes to the one cap between them.
+fn one_cap_holds_ipv4_and_ipv6_together(lab: &mut Lab) -> anyhow::Result<()> {
+    boot_ipv6(lab)?;
+    // The ISP routes the prefix to the router's link-local address, as the console has it.
+    let console = lab.console()?;
+    let link_local = console
+        .wait_for(
+            &mut Cursor::default(),
+            &re(r"openfeo: wan wan0 ipv6 link-local (fe80:[0-9a-f:]+)"),
+            SOON,
+        )?
+        .groups
+        .first()
+        .cloned()
+        .flatten()
+        .context("no link-local address in the line")?;
+    lab.isp_route_block6(openfeo_harness::lab::ROUTED_PREFIX6, &link_local)?;
+    console.wait_for(
+        &mut Cursor::default(),
+        &re(r"openfeo: wan wan0 ipv6 router fe80::1 \(learned\)"),
+        BOOT_TIMEOUT,
+    )?;
+    let _isp = traffic::serve(&lab.isp0, TRAFFIC_PORT)?;
+    let api = api(lab)?;
+    let token = api.claim(PASSWORD)?;
+    let mut ws = api.ws_with(&token)?;
+    with_line(&mut ws, LINE_KBIT)?;
+    let mac = traffic::mac_of(&lab.lan0, "lan0")?;
+
+    // Each family reaches the ISP by itself first, at well over the cap.
+    let alone = (
+        traffic::pull(&lab.lan0, ISP_TRAFFIC.parse()?, OFFERED_MBIT.0, 5)?,
+        traffic::pull(&lab.lan0, ISP_TRAFFIC6.parse()?, OFFERED_MBIT.0, 5)?,
+    );
+    let (four, six) = (alone.0.finish()?, alone.1.finish()?);
+    ensure!(
+        four.mbit_after(1) > CAPS_MBIT.0 * 2.0 && six.mbit_after(1) > CAPS_MBIT.0 * 2.0,
+        "not held, IPv4 moved {:.2} Mbit/s and IPv6 {:.2}",
+        four.mbit_after(1),
+        six.mbit_after(1)
+    );
+
+    hold(&mut ws, &mac, SHARE, 0, CAPS_BPS)?;
+    let together = (
+        traffic::pull(&lab.lan0, ISP_TRAFFIC.parse()?, OFFERED_MBIT.0, FLOW_SECS)?,
+        traffic::pull(&lab.lan0, ISP_TRAFFIC6.parse()?, OFFERED_MBIT.0, FLOW_SECS)?,
+    );
+    let (four, six) = (together.0.finish()?, together.1.finish()?);
+    let (rate4, rate6) = (four.mbit_after(SETTLING), six.mbit_after(SETTLING));
+    eprintln!(
+        "traffic: one cap of {}: IPv4 {rate4:.2} Mbit/s ({:?}), IPv6 {rate6:.2} ({:?})",
+        CAPS_MBIT.0, four.per_sec, six.per_sec
+    );
+    ensure!(
+        (rate4 + rate6 - CAPS_MBIT.0).abs() <= CAPS_MBIT.0 * 0.15,
+        "the two families together moved {:.2} Mbit/s against a cap of {}",
+        rate4 + rate6,
+        CAPS_MBIT.0
+    );
+    ensure!(
+        rate4 > 0.5 && rate6 > 0.5,
+        "one family was starved: IPv4 {rate4:.2} Mbit/s, IPv6 {rate6:.2}"
+    );
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// SPEC §7.5: the line is whichever WAN carries the default route, a PPPoE session included:
+/// a device is held both ways through one.
+fn a_throttle_holds_over_pppoe(lab: &mut Lab) -> anyhow::Result<()> {
+    boot_pppoe(lab)?;
+    let _isp = traffic::serve(&lab.isp0, TRAFFIC_PORT)?;
+    let api = api(lab)?;
+    let token = api.claim(PASSWORD)?;
+    let mut ws = api.ws_with(&token)?;
+    with_line(&mut ws, LINE_KBIT)?;
+    let mac = traffic::mac_of(&lab.lan0, "lan0")?;
+    not_held(
+        "the pull over PPPoE before the hold",
+        &traffic::pull(&lab.lan0, ISP_TRAFFIC.parse()?, OFFERED_MBIT.0, 5)?.finish()?,
+        CAPS_MBIT.0,
+    )?;
+    hold(&mut ws, &mac, SHARE, 0, CAPS_BPS)?;
+    let (pull, push) = (pull_of(&lab.lan0)?, push_of(&lab.lan0)?);
+    held("the pull over PPPoE", &pull.finish()?, CAPS_MBIT.0)?;
+    held("the push over PPPoE", &push.finish()?, CAPS_MBIT.1)?;
+    ensure!(
+        lab.console()?.count(&re(PPPOE_SESSION)) == 1,
+        "the session was made again"
+    );
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+const VM_VLANS: &str = include_str!("../fixtures/vm-vlans.toml");
+
+/// Boot the VLAN fixture as the `m2` suite does: the ISP on `wan0.101` with Kea there, `lan0`
+/// the main host and the lab's `lan1` namespace the host on `trusted`'s untagged port. The
+/// scenario skips where the host's kernel cannot tag.
+fn boot_vlans(lab: &mut Lab) -> anyhow::Result<()> {
+    openfeo_harness::vlanprobe::require_vlan_links()?;
+    lab.add_lan1()?;
+    let tagged = lab.isp0_tagged(101)?;
+    lab.start_kea_on(&tagged)?;
+    lab.with_config(VM_VLANS)?;
+    lab.boot("")?;
+    let console = lab.console()?;
+    console.wait_for(&mut Cursor::default(), &re(LISTENING), BOOT_TIMEOUT)?;
+    console.wait_for(&mut Cursor::default(), &re(BOUND), BOOT_TIMEOUT)?;
+    lab.lan_side_host()?;
+    Lab::host(second_host(lab)?, "lan1", "192.168.3.2/24", "192.168.3.1")?;
+    Ok(())
+}
+
+/// SPEC §7.5: every LAN's bridge has the counters and the caps, a tagged one and a second
+/// one alike. A device on each is listed under its own LAN's name, and each, held, is held.
+fn a_tagged_lan_and_a_second_lan_are_counted_and_capped(lab: &mut Lab) -> anyhow::Result<()> {
+    boot_vlans(lab)?;
+    let _isp = traffic::serve(&lab.isp0, TRAFFIC_PORT)?;
+    // A device of its own on `guest`: a sub-interface is born with its parent's hardware
+    // address, which is the main host's.
+    let guest = lab.vlan_host(&lab.lan0, "lan0", 223, "guest")?;
+    guest.ip(&["link", "set", "dev", "lan0.223", "down"])?;
+    guest.ip(&[
+        "link",
+        "set",
+        "dev",
+        "lan0.223",
+        "address",
+        "02:00:00:00:02:23",
+    ])?;
+    Lab::host(&guest, "lan0.223", "192.168.2.50/24", "192.168.2.1")?;
+    let trusted = second_host(lab)?;
+    let api = api(lab)?;
+    let token = api.claim(PASSWORD)?;
+    let mut ws = api.ws_with(&token)?;
+    with_line(&mut ws, LINE_KBIT)?;
+    let devices = [
+        ("guest", &guest, traffic::mac_of(&guest, "lan0.223")?),
+        ("trusted", trusted, traffic::mac_of(trusted, "lan1")?),
+    ];
+    ensure!(devices[0].2 == "02:00:00:00:02:23", "{}", devices[0].2);
+
+    let isp: SocketAddr = ISP_TRAFFIC.parse()?;
+    let first = (
+        traffic::pull(&guest, isp, OFFERED_MBIT.0, 5)?,
+        traffic::pull(trusted, isp, OFFERED_MBIT.0, 5)?,
+    );
+    not_held(
+        "the guest's pull before the hold",
+        &first.0.finish()?,
+        CAPS_MBIT.0,
+    )?;
+    not_held(
+        "the trusted host's pull before the hold",
+        &first.1.finish()?,
+        CAPS_MBIT.0,
+    )?;
+    let deadline = Instant::now() + SOON;
+    loop {
+        let read = ws.traffic()?.unwrap_or_default();
+        let listed: Vec<Option<&str>> = devices
+            .iter()
+            .map(|(_, _, mac)| row(&read, mac).map(|device| device.lan.as_str()))
+            .collect();
+        if listed == [Some("guest"), Some("trusted")] {
+            ensure!(
+                devices
+                    .iter()
+                    .all(|(_, _, mac)| totals(&read, mac).0 > 1_000_000),
+                "listed, with little counted: {read:?}"
+            );
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "each device under its own LAN's name: {listed:?} in {read:?}"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    for (_, _, mac) in &devices {
+        hold(&mut ws, mac, SHARE, 0, CAPS_BPS)?;
+    }
+    let pulls = (pull_of(&guest)?, pull_of(trusted)?);
+    held("the guest's pull", &pulls.0.finish()?, CAPS_MBIT.0)?;
+    held("the trusted host's pull", &pulls.1.finish()?, CAPS_MBIT.0)?;
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// [`lab_verb`], for a test that has the LAN host move something: `pull <mbit> <secs>` begins
+/// a paced pull from the ISP side's end ([`traffic::serve`], which the scenario has started)
+/// and answers at once. The transfer is kept in `pulls` and runs on while the test watches.
+fn traffic_verb(
+    lab: &Lab,
+    qmp: &mut Qmp,
+    pulls: &mut Vec<traffic::Flow>,
+    verb: &str,
+) -> anyhow::Result<()> {
+    let words: Vec<&str> = verb.split_whitespace().collect();
+    match words.as_slice() {
+        ["pull", mbit, secs] => {
+            let (mbit, secs) = (mbit.parse()?, secs.parse()?);
+            ensure!(
+                (1..=100).contains(&mbit) && (1..=120).contains(&secs),
+                "a pull is 1 to 100 Mbit/s for 1 to 120 s"
+            );
+            pulls.push(traffic::pull(&lab.lan0, ISP_TRAFFIC.parse()?, mbit, secs)?);
+            Ok(())
+        }
+        _ => lab_verb(lab, qmp, verb),
+    }
+}
+
+/// `@openfeo/client`'s traffic calls (SPEC §7.5, §8.3; M4 part 4a), run by Node inside the
+/// LAN namespace against the booted router (`web/client/itest/traffic.test.ts`): the line
+/// given its speed by an apply and a confirm, this machine seen pulling on the topic
+/// `traffic` at the pace the lab offers, held to a quarter of the line through the client and
+/// seen at the cap, and let go. What the router made of it is read on the console. Skipped as
+/// the other client scenarios are.
+fn the_javascript_client_reads_traffic_and_throttles_from_the_lan(
+    lab: &mut Lab,
+) -> anyhow::Result<()> {
+    web::node_ready()?;
+    boot(lab, "")?;
+    let _isp = traffic::serve(&lab.isp0, TRAFFIC_PORT)?;
+    let ctl = web::LabCtl::new(&lab.run_dir)?;
+    let mut qmp = lab.qmp()?;
+    let mut pulls = Vec::new();
+    let mut vitest = web::tool(&lab.lan0, "vitest")?;
+    vitest
+        .args([
+            "run",
+            "--config",
+            "client/itest/vitest.config.ts",
+            "traffic.test",
+        ])
+        .env("OPENFEO_ROUTER", "https://192.168.1.1")
+        .env("OPENFEO_PASSWORD", PASSWORD)
+        .env("OPENFEO_LAB_CTL", ctl.dir())
+        .env("NODE_TLS_REJECT_UNAUTHORIZED", "0");
+    ctl.serve_while(
+        vitest,
+        &lab.run_dir.join("client-traffic-itest.log"),
+        Duration::from_secs(300),
+        |verb| traffic_verb(lab, &mut qmp, &mut pulls, verb),
+    )?;
+    ensure!(pulls.len() == 1, "the test asked for {} pulls", pulls.len());
+    let mac = traffic::mac_of(&lab.lan0, "lan0")?;
+    let console = lab.console()?;
+    for line in [
+        format!(r"openfeo: traffic: throttle of {mac} to 25% for 60 s asked from 192\.168\.1\.2$"),
+        format!(r"openfeo: traffic: lift of {mac} asked from 192\.168\.1\.2$"),
+    ] {
+        ensure!(
+            console.count(&re(&line)) >= 1,
+            "{line} is not on the console"
+        );
+    }
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
+
+/// Who is using the line, in a browser (SPEC §7.5, §7.8, §8.4; M4 part 4a): Chromium inside the
+/// LAN namespace opens the panel at the booted router (`web/panel/e2e/traffic.spec.ts`). The
+/// LAN host is the device: it takes a lease under a name, is on the Traffic page with nothing
+/// to hold it to until the line is given its speed on the WAN page (applied and confirmed in
+/// the window the router was booted with), then pulls from the ISP side, is held to a quarter
+/// of the line from its row and seen at the cap with the page still answering, is found on
+/// the dashboard, and is let go. What the router made of it is read on the console. The new
+/// screens' screenshots join the others. Skipped as the other browser scenarios are.
+fn the_panel_shows_who_is_using_the_line_in_a_browser(lab: &mut Lab) -> anyhow::Result<()> {
+    const WINDOW: u32 = 40;
+    web::ready()?;
+    boot(lab, &format!("openfeo.confirm_secs={WINDOW}"))?;
+    let _isp = traffic::serve(&lab.isp0, TRAFFIC_PORT)?;
+    let shots = std::env::var_os("OPENFEO_SHOTS")
+        .map_or_else(|| lab.run_dir.join("panel-shots"), std::path::PathBuf::from);
+    web::settle(&lab.lan0, "lan0")?;
+    let ctl = web::LabCtl::new(&lab.run_dir)?;
+    let mut qmp = lab.qmp()?;
+    let mut pulls = Vec::new();
+    let mut playwright = web::tool(&lab.lan0, "playwright")?;
+    playwright
+        .args([
+            "test",
+            "--config",
+            "panel/playwright.config.ts",
+            "traffic.spec",
+        ])
+        .env("OPENFEO_PANEL_URL", format!("https://{HOST}"))
+        .env("OPENFEO_PANEL_RESOLVE", format!("{HOST} 192.168.1.1"))
+        .env("OPENFEO_E2E_OUT", lab.run_dir.join("e2e-traffic"))
+        .env("OPENFEO_SHOTS", &shots)
+        .env("OPENFEO_PASSWORD", PASSWORD)
+        .env("OPENFEO_LAB_CTL", ctl.dir());
+    ctl.serve_while(
+        playwright,
+        &lab.run_dir.join("playwright-traffic.log"),
+        Duration::from_secs(360),
+        |verb| traffic_verb(lab, &mut qmp, &mut pulls, verb),
+    )?;
+    // A little to be seen by, then the transfer that is held and let go.
+    ensure!(pulls.len() == 2, "the test asked for {} pulls", pulls.len());
+    let mac = traffic::mac_of(&lab.lan0, "lan0")?;
+    let console = lab.console()?;
+    for (line, times) in [
+        (r"openfeo: config: confirmed".to_owned(), 1),
+        (
+            format!(
+                r"openfeo: traffic: throttle of {mac} to 25% for 7200 s asked from 192\.168\.1\.2$"
+            ),
+            1,
+        ),
+        (
+            format!(r"openfeo: traffic: lift of {mac} asked from 192\.168\.1\.2$"),
+            1,
+        ),
+    ] {
+        let found = console.count(&re(&line));
+        ensure!(
+            found == times,
+            "{line} is on the console {found} times, not {times}"
+        );
+    }
+    no_task_failed(lab)?;
+    password_never_logged(lab)
+}
 
 fn main() -> ExitCode {
     if let Err(err) = sandbox::enter() {

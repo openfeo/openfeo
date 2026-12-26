@@ -83,12 +83,30 @@ pub fn http_get(ns: &NetNs, addr: SocketAddr, path: &str, timeout: Duration) -> 
 ///
 /// When ping cannot be run or prints no summary.
 pub fn ping_loop(ns: &NetNs, target: &str, count: usize, interval: Duration) -> Result<PingStats> {
+    ping_sized(ns, target, count, interval, 56)
+}
+
+/// [`ping_loop`] with `payload` bytes in each echo request (`-s`; ping's own default is 56), for
+/// a scenario that counts bytes or fills a cap.
+///
+/// # Errors
+///
+/// When ping cannot be run or prints no summary.
+pub fn ping_sized(
+    ns: &NetNs,
+    target: &str,
+    count: usize,
+    interval: Duration,
+    payload: usize,
+) -> Result<PingStats> {
     let mut cmd = ns.command("ping")?;
     cmd.args([
         "-c",
         &count.to_string(),
         "-i",
         &format!("{:.3}", interval.as_secs_f64()),
+        "-s",
+        &payload.to_string(),
         "-W",
         "1",
         target,

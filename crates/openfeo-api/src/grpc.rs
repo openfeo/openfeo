@@ -14,11 +14,12 @@ use openfeo_config::api::{
     ApplyConfigRequest, ApplyConfigResponse, ChangePasswordRequest, ChangePasswordResponse,
     ConfirmConfigRequest, ConfirmConfigResponse, DumpRoutesRequest, DumpRoutesResponse, ErrorCode,
     GetConfigRequest, GetConfigResponse, GetHistoryRequest, GetHistoryResponse, GetLeasesRequest,
-    GetLeasesResponse, GetStateRequest, GetStateResponse, LoginRequest, LoginResponse,
-    LogoutRequest, LogoutResponse, LogsRequest, LogsResponse, RebootRequest, RebootResponse,
-    RevertConfigRequest, RevertConfigResponse, ServerMsg, SetInitialPasswordRequest,
-    SetInitialPasswordResponse, SubscribeRequest, SubscribeResponse, ValidateConfigRequest,
-    ValidateConfigResponse, server_msg, subscribe_response, telemetry,
+    GetLeasesResponse, GetStateRequest, GetStateResponse, GetTrafficRequest, GetTrafficResponse,
+    LiftThrottleRequest, LiftThrottleResponse, LoginRequest, LoginResponse, LogoutRequest,
+    LogoutResponse, LogsRequest, LogsResponse, RebootRequest, RebootResponse, RevertConfigRequest,
+    RevertConfigResponse, ServerMsg, SetInitialPasswordRequest, SetInitialPasswordResponse,
+    SubscribeRequest, SubscribeResponse, ThrottleDeviceRequest, ThrottleDeviceResponse,
+    ValidateConfigRequest, ValidateConfigResponse, server_msg, subscribe_response, telemetry,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -35,6 +36,7 @@ use crate::pb::config_service_server::ConfigService;
 use crate::pb::diagnostics_service_server::DiagnosticsService;
 use crate::pb::state_service_server::StateService;
 use crate::pb::system_service_server::SystemService;
+use crate::pb::traffic_service_server::TrafficService;
 use crate::server::{ApiError, Shared};
 use crate::ws::Slot;
 
@@ -172,6 +174,7 @@ fn stream_item(message: ServerMsg) -> Option<Result<SubscribeResponse, Status>> 
             telemetry::Body::State(state) => subscribe_response::Body::State(state),
             telemetry::Body::Counters(counters) => subscribe_response::Body::Counters(counters),
             telemetry::Body::Leases(leases) => subscribe_response::Body::Leases(leases),
+            telemetry::Body::Traffic(traffic) => subscribe_response::Body::Traffic(traffic),
         },
         server_msg::Body::Error(error) => {
             return Some(Err(Status::data_loss(error.message)));
@@ -207,6 +210,9 @@ async fn feed(
     let mut counters = conn
         .wants(Topic::Counters)
         .then(|| shared.telemetry.subscribe());
+    let mut traffic = conn
+        .wants(Topic::Traffic)
+        .then(|| shared.telemetry.subscribe_traffic());
     let mut logs = conn
         .wants(Topic::Logs)
         .then(|| LogFeed::from_now(&shared.log));
@@ -249,6 +255,15 @@ async fn feed(
                 }
             } => match sample {
                 Some(sample) => conn.push_counters(&sample),
+                None => return,
+            },
+            read = async {
+                match traffic.as_mut() {
+                    Some(sub) => sub.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => match read {
+                Some(read) => conn.push_traffic(&read),
                 None => return,
             },
             batch = async {
@@ -353,6 +368,43 @@ impl DiagnosticsService for Grpc {
     ) -> Result<Response<DumpRoutesResponse>, Status> {
         token(&self.shared, &request)?;
         Ok(Response::new(self.shared.dump_routes()))
+    }
+}
+
+#[tonic::async_trait]
+impl TrafficService for Grpc {
+    async fn get_traffic(
+        &self,
+        request: Request<GetTrafficRequest>,
+    ) -> Result<Response<GetTrafficResponse>, Status> {
+        token(&self.shared, &request)?;
+        Ok(Response::new(self.shared.traffic()))
+    }
+
+    async fn throttle_device(
+        &self,
+        request: Request<ThrottleDeviceRequest>,
+    ) -> Result<Response<ThrottleDeviceResponse>, Status> {
+        token(&self.shared, &request)?;
+        let from = from(&request)?;
+        self.shared
+            .throttle_device(request.get_ref(), from)
+            .await
+            .map(Response::new)
+            .map_err(|error| status(&error))
+    }
+
+    async fn lift_throttle(
+        &self,
+        request: Request<LiftThrottleRequest>,
+    ) -> Result<Response<LiftThrottleResponse>, Status> {
+        token(&self.shared, &request)?;
+        let from = from(&request)?;
+        self.shared
+            .lift_throttle(request.get_ref(), from)
+            .await
+            .map(Response::new)
+            .map_err(|error| status(&error))
     }
 }
 
@@ -1132,6 +1184,547 @@ mod tests {
         assert!(
             refused.message().contains("421") || refused.code() == tonic::Code::Unknown,
             "{refused:?}"
+        );
+    }
+
+    // --- TrafficService (SPEC §7.5, §8.3) ---------------------------------------------------
+
+    use std::net::IpAddr;
+    use std::time::{Duration, Instant};
+
+    use openfeo_config::Shaping;
+    use openfeo_config::api::{
+        ErrorCode, GetTrafficRequest, GetTrafficResponse, LiftThrottleRequest,
+        LiftThrottleResponse, ThrottleDeviceRequest, ThrottleDeviceResponse, subscribe_response,
+    };
+    use openfeo_config::state::{DeviceTraffic, Throttle, ThrottleIdle, Traffic};
+    use openfeo_world::{MacAddr, TrafficApplied};
+
+    use crate::ThrottleRefusal;
+    use crate::pb::traffic_service_client::TrafficServiceClient;
+    use crate::server::{line_lift_asked, line_throttle_asked};
+    use crate::testing::Ask;
+
+    const DEVICE: &str = "02:00:00:00:00:c1";
+
+    fn device() -> MacAddr {
+        MacAddr([0x02, 0, 0, 0, 0, 0xc1])
+    }
+
+    fn lan_client() -> IpAddr {
+        IpAddr::from([192, 168, 1, 23])
+    }
+
+    /// One read stamped `ms`: the device, with `down` bytes to it.
+    fn read_at(ms: u64, down: u64) -> Traffic {
+        Traffic {
+            monotonic_ms: ms,
+            devices: vec![DeviceTraffic {
+                mac: DEVICE.to_owned(),
+                lan: "lan0".to_owned(),
+                down_bytes: down,
+                up_bytes: 7,
+                seen_monotonic_ms: Some(ms),
+            }],
+        }
+    }
+
+    /// `wan0` said to carry `down` and `up`.
+    fn line_speeds(api: &TestApi, down: Option<u32>, up: Option<u32>) {
+        api.shared.publisher.update(|world| {
+            Arc::make_mut(&mut world.config).wans[0].shaping = Some(Shaping {
+                download_kbit: down,
+                upload_kbit: up,
+            });
+        });
+    }
+
+    /// The rig with a line of 900 Mbit/s down and 110 up, and the kernel holding the tables.
+    async fn with_a_line() -> (TestApi, String) {
+        let (api, token) = TestApi::with_password(PASSWORD).await;
+        line_speeds(&api, Some(900_000), Some(110_000));
+        api.shared
+            .publisher
+            .update(|world| world.traffic_applied = TrafficApplied::Applied);
+        (api, token)
+    }
+
+    fn throttle_ask(mac: &str, percent: u32, secs: u32) -> ThrottleDeviceRequest {
+        ThrottleDeviceRequest {
+            mac: mac.to_owned(),
+            percent,
+            secs,
+        }
+    }
+
+    /// What the socket is answered for the newest read.
+    async fn traffic_over_ws(ws: &mut crate::testing::Ws) -> Option<Traffic> {
+        match asked(ws, request::Body::GetTraffic(GetTrafficRequest {})).await {
+            Ok(response::Body::GetTraffic(GetTrafficResponse { traffic })) => traffic,
+            other => panic!("the traffic, not {other:?}"),
+        }
+    }
+
+    /// Until the API answers `wanted` as its newest read; the telemetry reads once a second.
+    async fn until_newest(ws: &mut crate::testing::Ws, wanted: &Traffic) {
+        let began = Instant::now();
+        while traffic_over_ws(ws).await.as_ref() != Some(wanted) {
+            assert!(began.elapsed() < Duration::from_secs(5), "never read");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn get_traffic_answers_the_newest_read_and_nothing_before_the_first() {
+        let (api, token) = TestApi::with_password(PASSWORD).await;
+        let mut ws = api.ws_with(&token).await;
+        let mut client = TrafficServiceClient::new(api.channel().await);
+        assert_eq!(traffic_over_ws(&mut ws).await, None);
+        let over_grpc = client
+            .get_traffic(with_token(GetTrafficRequest {}, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(over_grpc, GetTrafficResponse { traffic: None });
+
+        api.traffic.set(Some(read_at(5_000, 100)));
+        until_newest(&mut ws, &read_at(5_000, 100)).await;
+        let over_grpc = client
+            .get_traffic(with_token(GetTrafficRequest {}, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(over_grpc.traffic, Some(read_at(5_000, 100)));
+
+        api.traffic.set(Some(read_at(6_000, 900)));
+        until_newest(&mut ws, &read_at(6_000, 900)).await;
+        // A read that fails leaves the newest one standing.
+        api.traffic.set(None);
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        assert_eq!(traffic_over_ws(&mut ws).await, Some(read_at(6_000, 900)));
+    }
+
+    #[tokio::test]
+    async fn the_topic_traffic_is_pushed_each_second() {
+        let (api, token) = TestApi::with_password(PASSWORD).await;
+        api.traffic.set(Some(read_at(5_000, 100)));
+        let mut ws = api.ws_with(&token).await;
+        ws.subscribe("traffic", 0).await;
+        assert_eq!(ws.next_traffic().await, read_at(5_000, 100));
+        let first = Instant::now();
+        assert_eq!(ws.next_traffic().await, read_at(5_000, 100));
+        let apart = first.elapsed();
+        assert!(
+            (Duration::from_millis(700)..=Duration::from_millis(1_500)).contains(&apart),
+            "{apart:?} apart"
+        );
+        api.traffic.set(Some(read_at(7_000, 400)));
+        let began = Instant::now();
+        while ws.next_traffic().await != read_at(7_000, 400) {
+            assert!(began.elapsed() < Duration::from_secs(5), "never pushed");
+        }
+
+        // And as a stream: the topic alone, so the first thing sent is a read.
+        let mut client = StateServiceClient::new(api.channel().await);
+        let mut stream = client
+            .subscribe(with_token(
+                SubscribeRequest {
+                    topics: vec!["traffic".to_owned()],
+                    backlog: 0,
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let pushed = stream.next().await.unwrap().unwrap();
+        assert_eq!(
+            pushed.body,
+            Some(subscribe_response::Body::Traffic(read_at(7_000, 400)))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_that_fails_is_a_second_with_no_push_and_the_link_counters_still_go() {
+        use openfeo_config::api::{Telemetry, telemetry};
+
+        let (api, token) = TestApi::with_password(PASSWORD).await;
+        let mut ws = api.ws_with(&token).await;
+        ws.subscribe("traffic", 0).await;
+        ws.subscribe("counters", 0).await;
+        // Every read of the devices fails: two and a half seconds of link counters alone.
+        let (mut counters, mut traffic) = (0, 0);
+        let until = tokio::time::Instant::now() + Duration::from_millis(2_500);
+        while let Ok(message) = tokio::time::timeout_at(until, ws.msg()).await {
+            match message.body {
+                Some(server_msg::Body::Telemetry(Telemetry {
+                    body: Some(telemetry::Body::Counters(_)),
+                    ..
+                })) => counters += 1,
+                Some(server_msg::Body::Telemetry(Telemetry {
+                    body: Some(telemetry::Body::Traffic(_)),
+                    ..
+                })) => traffic += 1,
+                _ => {}
+            }
+        }
+        assert!(counters >= 2, "{counters} pushes of the link counters");
+        assert_eq!(traffic, 0);
+        // And a read that works is pushed.
+        api.traffic.set(Some(read_at(9_000, 1)));
+        assert_eq!(ws.next_traffic().await, read_at(9_000, 1));
+    }
+
+    #[tokio::test]
+    async fn throttle_device_refuses_what_is_out_of_range() {
+        let (api, token) = with_a_line().await;
+        let not_an_address = "not a hardware address";
+        let a_group = "a group address is not one device";
+        let a_share = "a share is from 1 to 99 percent";
+        let too_long = "a throttle lasts at most 720 hours";
+        for (ask, words) in [
+            (throttle_ask("", 25, 0), not_an_address),
+            (throttle_ask("02:00:00:00:00", 25, 0), not_an_address),
+            (throttle_ask("02:00:00:00:00:c1:00", 25, 0), not_an_address),
+            (throttle_ask("02-00-00-00-00-c1", 25, 0), not_an_address),
+            (throttle_ask("0200.0000.00c1", 25, 0), not_an_address),
+            (throttle_ask("+2:00:00:00:00:c1", 25, 0), not_an_address),
+            (throttle_ask("2:0:0:0:0:c1", 25, 0), not_an_address),
+            (throttle_ask("zz:00:00:00:00:c1", 25, 0), not_an_address),
+            (throttle_ask(" 02:00:00:00:00:c1", 25, 0), not_an_address),
+            (throttle_ask("01:00:5e:00:00:01", 25, 0), a_group),
+            (throttle_ask("ff:ff:ff:ff:ff:ff", 25, 0), a_group),
+            (throttle_ask("33:33:00:00:00:01", 25, 0), a_group),
+            (throttle_ask(DEVICE, 0, 0), a_share),
+            (throttle_ask(DEVICE, 100, 0), a_share),
+            (throttle_ask(DEVICE, 256 + 25, 0), a_share),
+            (throttle_ask(DEVICE, u32::MAX, 0), a_share),
+            (throttle_ask(DEVICE, 25, 2_592_001), too_long),
+            (throttle_ask(DEVICE, 25, u32::MAX), too_long),
+        ] {
+            let refused = api
+                .shared
+                .throttle_device(&ask, lan_client())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (refused.code, refused.message.as_str()),
+                (ErrorCode::InvalidArgument, words),
+                "{ask:?}"
+            );
+        }
+        for mac in ["", "nonsense", "01:00:5e:00:00:01"] {
+            let ask = LiftThrottleRequest {
+                mac: mac.to_owned(),
+            };
+            let refused = api
+                .shared
+                .lift_throttle(&ask, lan_client())
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, ErrorCode::InvalidArgument, "{mac}");
+        }
+        assert_eq!(api.throttler.asks(), [], "nothing reached the throttler");
+
+        // The refusal travels: over the socket with its code and words, over gRPC as its code.
+        let mut ws = api.ws_with(&token).await;
+        let refused = asked(
+            &mut ws,
+            request::Body::ThrottleDevice(throttle_ask(DEVICE, 100, 0)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::InvalidArgument);
+        assert_eq!(refused.message, a_share);
+        let mut client = TrafficServiceClient::new(api.channel().await);
+        let refused = client
+            .throttle_device(with_token(throttle_ask("nonsense", 25, 0), &token))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert_eq!(refused.message(), not_an_address);
+
+        // The edges of each range are taken.
+        for ask in [
+            throttle_ask(DEVICE, 1, 0),
+            throttle_ask(DEVICE, 99, 0),
+            throttle_ask(DEVICE, 25, 2_592_000),
+        ] {
+            api.shared
+                .throttle_device(&ask, lan_client())
+                .await
+                .unwrap();
+        }
+        assert_eq!(api.throttler.asks().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_hardware_address_is_taken_in_either_case_and_answered_in_lower() {
+        let (api, token) = with_a_line().await;
+        let mut ws = api.ws_with(&token).await;
+        let answered = asked(
+            &mut ws,
+            request::Body::ThrottleDevice(throttle_ask("02:00:00:00:00:C1", 25, 0)),
+        )
+        .await;
+        let Ok(response::Body::ThrottleDevice(ThrottleDeviceResponse {
+            throttle: Some(throttle),
+        })) = answered
+        else {
+            panic!("the throttle, not {answered:?}");
+        };
+        assert_eq!(throttle.mac, "02:00:00:00:00:c1");
+        let lifted = asked(
+            &mut ws,
+            request::Body::LiftThrottle(LiftThrottleRequest {
+                mac: "02:00:00:00:00:C1".to_owned(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            lifted,
+            Ok(response::Body::LiftThrottle(LiftThrottleResponse {}))
+        );
+        assert_eq!(
+            api.throttler.asks(),
+            [Ask::Throttle(device(), 25, 0), Ask::Lift(device())]
+        );
+    }
+
+    #[tokio::test]
+    async fn throttle_device_refuses_a_line_without_both_speeds() {
+        let (api, _token) = TestApi::with_password(PASSWORD).await;
+        let ask = throttle_ask(DEVICE, 25, 0);
+        let words = "the line's speed is not set in both directions";
+        let refused = api
+            .shared
+            .throttle_device(&ask, lan_client())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (ErrorCode::FailedPrecondition, words),
+            "no speed at all"
+        );
+        for (down, up) in [(Some(900_000), None), (None, Some(110_000))] {
+            line_speeds(&api, down, up);
+            let refused = api
+                .shared
+                .throttle_device(&ask, lan_client())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (refused.code, refused.message.as_str()),
+                (ErrorCode::FailedPrecondition, words),
+                "{down:?} {up:?}"
+            );
+        }
+        assert_eq!(api.throttler.asks(), []);
+        // With both it is taken.
+        line_speeds(&api, Some(900_000), Some(110_000));
+        api.shared
+            .throttle_device(&ask, lan_client())
+            .await
+            .unwrap();
+        assert_eq!(api.throttler.asks(), [Ask::Throttle(device(), 25, 0)]);
+    }
+
+    #[tokio::test]
+    async fn throttle_device_answers_the_throttle_as_the_state_has_it() {
+        let (api, token) = with_a_line().await;
+        let mut client = TrafficServiceClient::new(api.channel().await);
+        let before = openfeo_runtime::clock::boot_ms();
+        let answered = client
+            .throttle_device(with_token(throttle_ask(DEVICE, 25, 3_600), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        let after = openfeo_runtime::clock::boot_ms();
+        let throttle = answered.throttle.unwrap();
+        let ends = throttle.ends_uptime_ms.unwrap();
+        assert!(
+            (before + 3_600_000..=after + 3_600_000).contains(&ends),
+            "{ends}"
+        );
+        assert_eq!(
+            throttle,
+            Throttle {
+                mac: DEVICE.to_owned(),
+                percent: 25,
+                ends_uptime_ms: Some(ends),
+                down_bps: 225_000_000,
+                up_bps: 27_500_000,
+                idle: ThrottleIdle::Unspecified.into(),
+            }
+        );
+        assert_eq!(api.shared.state().throttles, [throttle]);
+
+        // Until it is lifted: no end. And while the kernel does not have the caps, it says so.
+        api.shared
+            .publisher
+            .update(|world| world.traffic_applied = TrafficApplied::Refused);
+        let answered = client
+            .throttle_device(with_token(throttle_ask(DEVICE, 50, 0), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        let throttle = answered.throttle.unwrap();
+        assert_eq!((throttle.percent, throttle.ends_uptime_ms), (50, None));
+        assert_eq!(throttle.idle(), ThrottleIdle::NotApplied);
+        assert_eq!((throttle.down_bps, throttle.up_bps), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_device_never_seen_may_be_throttled() {
+        let (api, _token) = with_a_line().await;
+        // No read of the counters names it, and no lease does.
+        assert_eq!(api.shared.traffic(), GetTrafficResponse { traffic: None });
+        let stranger = "52:54:00:ab:cd:ef";
+        assert!(
+            api.shared
+                .leases()
+                .leases
+                .iter()
+                .all(|lease| lease.mac != stranger)
+        );
+        let answered = api
+            .shared
+            .throttle_device(&throttle_ask(stranger, 10, 0), lan_client())
+            .await
+            .unwrap();
+        assert_eq!(answered.throttle.unwrap().mac, stranger);
+    }
+
+    #[tokio::test]
+    async fn lift_of_a_device_not_held_succeeds() {
+        // And it needs no line speed: the rig's line says none.
+        let (api, token) = TestApi::with_password(PASSWORD).await;
+        let mut client = TrafficServiceClient::new(api.channel().await);
+        let ask = LiftThrottleRequest {
+            mac: DEVICE.to_owned(),
+        };
+        let answered = client
+            .lift_throttle(with_token(ask, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(answered, LiftThrottleResponse {});
+        assert_eq!(api.throttler.asks(), [Ask::Lift(device())]);
+    }
+
+    #[tokio::test]
+    async fn the_257th_is_resource_exhausted() {
+        let (api, token) = with_a_line().await;
+        api.throttler.refuse(Some(ThrottleRefusal::Full));
+        let refused = api
+            .shared
+            .throttle_device(&throttle_ask(DEVICE, 25, 0), lan_client())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (
+                ErrorCode::ResourceExhausted,
+                "256 devices are throttled already; lift one first"
+            )
+        );
+        // And when the task that keeps the throttles is not there to answer.
+        api.throttler.refuse(Some(ThrottleRefusal::Unavailable));
+        let mut client = TrafficServiceClient::new(api.channel().await);
+        let refused = client
+            .throttle_device(with_token(throttle_ask(DEVICE, 25, 0), &token))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        let ask = LiftThrottleRequest {
+            mac: DEVICE.to_owned(),
+        };
+        let refused = client
+            .lift_throttle(with_token(ask, &token))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert_eq!(api.shared.state().throttles, []);
+    }
+
+    #[tokio::test]
+    async fn the_three_calls_need_a_session() {
+        let (api, _token) = with_a_line().await;
+        let mut client = TrafficServiceClient::new(api.channel().await);
+        let refused = client.get_traffic(GetTrafficRequest {}).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+        let refused = client
+            .throttle_device(throttle_ask(DEVICE, 25, 0))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+        let ask = LiftThrottleRequest {
+            mac: DEVICE.to_owned(),
+        };
+        let refused = client
+            .lift_throttle(with_token(ask, "not-a-token"))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+        assert_eq!(api.throttler.asks(), []);
+    }
+
+    #[tokio::test]
+    async fn a_throttle_and_a_lift_are_logged_with_who_asked() {
+        assert_eq!(
+            line_throttle_asked(device(), 25, 3_600, lan_client()),
+            "traffic: throttle of 02:00:00:00:00:c1 to 25% for 3600 s asked from 192.168.1.23"
+        );
+        assert_eq!(
+            line_throttle_asked(device(), 25, 0, lan_client()),
+            "traffic: throttle of 02:00:00:00:00:c1 to 25% until lifted asked from 192.168.1.23"
+        );
+        assert_eq!(
+            line_lift_asked(device(), lan_client()),
+            "traffic: lift of 02:00:00:00:00:c1 asked from 192.168.1.23"
+        );
+
+        let (api, _token) = with_a_line().await;
+        let ring = Arc::new(openfeo_runtime::log::Ring::new(64 * 1024));
+        let _guard = tracing::subscriber::set_default(openfeo_runtime::log::subscriber(
+            "openfeo",
+            ring.clone(),
+            Some(Box::new(std::io::sink())),
+        ));
+        let lift = LiftThrottleRequest {
+            mac: DEVICE.to_owned(),
+        };
+        // Once through first: a call site another test's thread reached first is off until
+        // the cache is rebuilt from here, where the subscriber is.
+        api.shared
+            .throttle_device(&throttle_ask(DEVICE, 10, 0), lan_client())
+            .await
+            .unwrap();
+        api.shared.lift_throttle(&lift, lan_client()).await.unwrap();
+        tracing::callsite::rebuild_interest_cache();
+        let before = ring.newest();
+        api.shared
+            .throttle_device(&throttle_ask(DEVICE, 25, 3_600), lan_client())
+            .await
+            .unwrap();
+        api.shared.lift_throttle(&lift, lan_client()).await.unwrap();
+        // One that is refused for what it asks is not a throttle anybody asked for.
+        api.shared
+            .throttle_device(&throttle_ask(DEVICE, 100, 0), lan_client())
+            .await
+            .unwrap_err();
+        let lines: Vec<String> = ring
+            .after(before, 16, usize::MAX)
+            .iter()
+            .map(|line| line.text.to_string())
+            .filter(|line| line.starts_with("traffic: "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                line_throttle_asked(device(), 25, 3_600, lan_client()),
+                line_lift_asked(device(), lan_client()),
+            ]
         );
     }
 }

@@ -6,6 +6,10 @@
 //! running kernel cannot load them (typically: upgraded on disk, not yet rebooted, so
 //! `/lib/modules/$(uname -r)` is gone) answers `ENOENT` to the first such rule. The probe applies
 //! a throwaway table using each expression once and turns that answer into a [`Skip`].
+//!
+//! The traffic scenarios (SPEC §7.5) also need the hook at a device's way out
+//! (`NETFILTER_EGRESS`) and nftables' netdev family (`NF_TABLES_NETDEV`), which the router's own
+//! kernel is built with and a host's may lack: [`require_netdev_egress`] asks for a chain there.
 
 use anyhow::{Context, Result};
 use openfeo_nft::{Nft, NftError};
@@ -89,7 +93,41 @@ pub fn require_expressions() -> Result<()> {
     }
 }
 
-pub(crate) fn running_kernel() -> String {
+/// `Ok` when the running kernel takes a netdev table with a chain on a device's way out (the
+/// egress hook, here on `lo`); `Err(Skip)` when it refuses one, any other error when the probe
+/// itself failed.
+///
+/// # Errors
+///
+/// [`Skip`] (inside the `anyhow::Error`) with libnftables' own words for a kernel that has no
+/// such hook; a plain error when libnftables could not be used at all.
+pub fn require_netdev_egress() -> Result<()> {
+    let table = json!({"family": "netdev", "name": TABLE});
+    let mut nft = Nft::new().context("libnftables context")?;
+    let result = nft.apply(&[
+        json!({"add": {"table": table}}),
+        json!({"delete": {"table": table}}),
+        json!({"add": {"table": table}}),
+        json!({"add": {"chain": {"family": "netdev", "table": TABLE, "name": "out",
+            "type": "filter", "hook": "egress", "dev": "lo", "prio": 0, "policy": "accept"}}}),
+    ]);
+    let _ = nft.apply(&[json!({"delete": {"table": table}})]);
+    match result {
+        Ok(()) => Ok(()),
+        Err(NftError::Rejected { message }) => Err(Skip(format!(
+            "kernel {} takes no nftables chain on a device's way out ({}); it wants \
+             NETFILTER_EGRESS and NF_TABLES_NETDEV",
+            running_kernel(),
+            message.lines().next().unwrap_or_default().trim()
+        ))
+        .into()),
+        Err(err) => Err(err).context("nft egress probe"),
+    }
+}
+
+/// The running kernel's release, for a probe's or a scenario's account of what it found.
+#[must_use]
+pub fn running_kernel() -> String {
     std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .map_or_else(|_| "?".to_owned(), |s| s.trim().to_owned())
 }

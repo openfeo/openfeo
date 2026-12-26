@@ -23,8 +23,8 @@ pub use error::ConfigError;
 pub use generated::{
     Admin, Config, Dhcp4Lease, Dhcp4Route, Dhcp4ServerLease, Dhcp4ServerLeases, Dhcp6Binding,
     Dhcp6Deprecated, Dhcp6Lease, DhcpWan, Dns, Firewall, Ipv6Wan, Lan, LanDhcp, PortForward,
-    PortMap, PortMapEntry, PppoeWan, PublicIpv4, Record, Rule, StaticLease, StaticWan, System, Wan,
-    wan,
+    PortMap, PortMapEntry, PppoeWan, PublicIpv4, Record, Rule, Shaping, StaticLease, StaticWan,
+    StoredThrottle, System, Throttles, Wan, wan,
 };
 
 /// Every generated type under one path, for code generated against this crate (`openfeo-api`'s
@@ -40,9 +40,9 @@ pub mod pb {
 pub mod state {
     pub use crate::generated::{
         AddressOrigin, AddressState, ConfigEffect, ConfigEffectKind, ConfigProblem,
-        ConfigViolation, Counters, DnsResolver, DnsState, LanState, Lease, Leases, LinkCounters,
-        LinkHistory, PendingConfig, PortState, PortUse, PortUseKind, State, SystemState, WanKind,
-        WanPhase, WanState,
+        ConfigViolation, Counters, DeviceTraffic, DnsResolver, DnsState, LanState, Lease, Leases,
+        LinkCounters, LinkHistory, PendingConfig, PortState, PortUse, PortUseKind, State,
+        SystemState, Throttle, ThrottleIdle, Traffic, WanKind, WanPhase, WanState,
     };
 }
 
@@ -59,13 +59,15 @@ pub mod api {
         ChangePasswordResponse, ClientMsg, ConfirmConfigRequest, ConfirmConfigResponse,
         DumpRoutesRequest, DumpRoutesResponse, Error, ErrorCode, GetConfigRequest,
         GetConfigResponse, GetHistoryRequest, GetHistoryResponse, GetLeasesRequest,
-        GetLeasesResponse, GetStateRequest, GetStateResponse, GetStatusResponse, LogBatch,
-        LogLevel, LogLine, LoginRequest, LoginResponse, LogoutRequest, LogoutResponse, LogsRequest,
-        LogsResponse, RebootRequest, RebootResponse, Request, Response, RevertConfigRequest,
+        GetLeasesResponse, GetStateRequest, GetStateResponse, GetStatusResponse, GetTrafficRequest,
+        GetTrafficResponse, LiftThrottleRequest, LiftThrottleResponse, LogBatch, LogLevel, LogLine,
+        LoginRequest, LoginResponse, LogoutRequest, LogoutResponse, LogsRequest, LogsResponse,
+        RebootRequest, RebootResponse, Request, Response, RevertConfigRequest,
         RevertConfigResponse, Route, RouteKind, ServerMsg, Session, SetInitialPasswordRequest,
         SetInitialPasswordResponse, Subscribe, SubscribeRequest, SubscribeResponse, Telemetry,
-        Unsubscribe, ValidateConfigRequest, ValidateConfigResponse, client_msg, request, response,
-        server_msg, subscribe_response, telemetry,
+        ThrottleDeviceRequest, ThrottleDeviceResponse, Unsubscribe, ValidateConfigRequest,
+        ValidateConfigResponse, client_msg, request, response, server_msg, subscribe_response,
+        telemetry,
     };
 }
 

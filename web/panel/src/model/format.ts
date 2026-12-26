@@ -25,6 +25,29 @@ export function rate(bitsPerSec: number): { value: string; unit: RateUnit } {
   return { value: scaled.toFixed(1), unit: RATE_UNITS[unit] ?? 'bit/s' }
 }
 
+/**
+ * A rate in Mbit/s to one decimal, for a column or a tile whose head names the unit once:
+ * `412.6`, `3.0`. Nothing at all is `0`, so that a device moving a little (`0.0`) is told from
+ * one moving nothing.
+ */
+export function mbit(bitsPerSec: number): string {
+  if (!Number.isFinite(bitsPerSec) || bitsPerSec < 0) {
+    return DASH
+  }
+  return bitsPerSec === 0 ? '0' : (bitsPerSec / 1_000_000).toFixed(1)
+}
+
+/**
+ * A speed that was set (the line's, a cap), in Mbit/s with the decimals it has and three at
+ * most, which is the config's own kbit/s: `900`, `27.5`, `0.064`.
+ */
+export function mbitExact(bitsPerSec: number): string {
+  if (!Number.isFinite(bitsPerSec) || bitsPerSec < 0) {
+    return DASH
+  }
+  return String(Math.round(bitsPerSec / 1000) / 1000)
+}
+
 /** How many bits per second one of `unit` is: what a chart divides by to say every value in one unit. */
 export function unitScale(unit: RateUnit): number {
   return 1000 ** Math.max(0, RATE_UNITS.indexOf(unit))

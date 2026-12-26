@@ -15,7 +15,7 @@ use openfeo_config::api::{
     server_msg, telemetry,
 };
 use openfeo_config::events::Event;
-use openfeo_config::state::{Counters, Lease, Leases, State};
+use openfeo_config::state::{Counters, Lease, Leases, State, Traffic};
 use prost::Message as _;
 
 use crate::limits::{EVENT_BACKLOG, EVENT_QUEUE, MAX_FRAME, MAX_SUBSCRIPTIONS};
@@ -62,6 +62,8 @@ pub enum Topic {
     Leases,
     /// `Counters` once a second; coalesced.
     Counters,
+    /// Every device's totals once a second; coalesced.
+    Traffic,
     /// Events as they happen; queued.
     Events,
     /// The log's lines as they are written; queued in the log itself, sent in batches.
@@ -76,6 +78,7 @@ impl Topic {
             "state" => Some(Topic::State),
             "leases" => Some(Topic::Leases),
             "counters" => Some(Topic::Counters),
+            "traffic" => Some(Topic::Traffic),
             "events" => Some(Topic::Events),
             "logs" => Some(Topic::Logs),
             _ => None,
@@ -89,6 +92,7 @@ impl Topic {
             Topic::State => "state",
             Topic::Leases => "leases",
             Topic::Counters => "counters",
+            Topic::Traffic => "traffic",
             Topic::Events => "events",
             Topic::Logs => "logs",
         }
@@ -108,6 +112,7 @@ pub struct Conn {
     /// the next is told from.
     leases_pushed: Option<(Vec<Lease>, bool)>,
     counters: Option<Counters>,
+    traffic: Option<Traffic>,
     events: VecDeque<Event>,
     /// Lines of the log not yet sent. The driver reads the log only when the writer is free,
     /// so this is one batch at most; the queue is the log itself.
@@ -267,6 +272,7 @@ impl Conn {
                         self.leases_pushed = None;
                     }
                     Topic::Counters => self.counters = None,
+                    Topic::Traffic => self.traffic = None,
                     Topic::Events => {
                         self.events.clear();
                         self.lost.remove(&Topic::Events);
@@ -349,6 +355,13 @@ impl Conn {
         }
     }
 
+    /// The latest read of the devices; replaces one not yet sent. Dropped unless subscribed.
+    pub fn push_traffic(&mut self, traffic: &Traffic) {
+        if self.wants(Topic::Traffic) {
+            self.traffic = Some(traffic.clone());
+        }
+    }
+
     /// An event; queued. Dropped unless subscribed.
     pub fn push_event(&mut self, event: &Event) {
         if self.wants(Topic::Events) {
@@ -426,6 +439,9 @@ impl Conn {
                 Topic::Counters,
                 telemetry::Body::Counters(counters),
             ));
+        }
+        if let Some(traffic) = self.traffic.take() {
+            return Some(telemetry(Topic::Traffic, telemetry::Body::Traffic(traffic)));
         }
         if let Some(event) = self.events.pop_front() {
             return Some(ServerMsg {
@@ -889,6 +905,53 @@ mod tests {
         assert!(pushed_leases(&sent[1]).is_some());
         assert_eq!(event_number(&sent[3]), Some(1));
         assert_eq!(Topic::parse("leases").map(Topic::as_str), Some("leases"));
+    }
+
+    /// The reads of the devices are coalesced as the link counters are: the writer holds one
+    /// unsent push at most, and a newer one takes its place.
+    #[test]
+    fn only_the_newest_traffic_waits_and_it_goes_after_the_counters() {
+        let read = |monotonic_ms| Traffic {
+            monotonic_ms,
+            ..Traffic::default()
+        };
+        let pushed = |message: &ServerMsg| match &message.body {
+            Some(server_msg::Body::Telemetry(Telemetry {
+                topic,
+                body: Some(telemetry::Body::Traffic(traffic)),
+            })) => Some((topic.clone(), traffic.monotonic_ms)),
+            _ => None,
+        };
+        let mut conn = Conn::subscribed(&[Topic::Traffic, Topic::Counters, Topic::Events]);
+        conn.push_event(&event(1));
+        conn.push_traffic(&read(1_000));
+        conn.push_traffic(&read(2_000));
+        conn.push_traffic(&read(3_000));
+        conn.push_counters(&Counters::default());
+        let sent = drain(&mut conn);
+        assert_eq!(sent.len(), 3, "the counters, one read, the event");
+        assert_eq!(pushed(&sent[0]), None);
+        assert_eq!(pushed(&sent[1]), Some(("traffic".to_owned(), 3_000)));
+        assert_eq!(event_number(&sent[2]), Some(1));
+        assert_eq!(Topic::parse("traffic"), Some(Topic::Traffic));
+        assert_eq!(Topic::Traffic.as_str(), "traffic");
+
+        // Not subscribed, nothing is kept; unsubscribed, what waited goes.
+        let mut deaf = authed();
+        deaf.push_traffic(&read(1_000));
+        assert_eq!(deaf.next_out(), None);
+        conn.push_traffic(&read(4_000));
+        let out = conn.on_binary(
+            &encode(&client(
+                9,
+                Body::Unsubscribe(Unsubscribe {
+                    topic: "traffic".into(),
+                }),
+            )),
+            &mut Fake,
+        );
+        assert_eq!(out, [Out::Send(ack(9))]);
+        assert_eq!(conn.next_out(), None);
     }
 
     #[test]

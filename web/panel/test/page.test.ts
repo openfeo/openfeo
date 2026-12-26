@@ -6,7 +6,7 @@ import { THEME_KEY } from '@openfeo/ui'
 import { flushPromises } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
-import { counters, event, NOW, state, UPTIME_SECS } from './fixtures'
+import { counters, event, lined, NOW, reads, state, throttle, UPTIME_SECS, type Device } from './fixtures'
 import { panelAt, signedIn, unmountAll } from './mounting'
 
 const UPTIME_MS = UPTIME_SECS * 1000
@@ -494,4 +494,121 @@ test('leaving the page lets go of the router', async () => {
   expect(router.open('state')).toHaveLength(0)
   expect(router.open('counters')).toHaveLength(0)
   expect(router.open('events')).toHaveLength(0)
+})
+
+// ---- How full the line is, and who is filling it (SPEC §7.5) ----
+
+const device = (n: number) => `02:00:00:00:00:${n.toString(16).padStart(2, '0')}`
+
+/** The dashboard of a router whose line is the mockup's, with these devices moving. */
+async function busy(devices: Device[] | null, held = lined(900, 110)) {
+  const made = await dashboard()
+  made.router.push('state', held)
+  made.router.push('leases', leases([['192.168.1.3', 'nas', 600]]))
+  for (const read of devices === null ? [] : reads(devices)) {
+    made.router.push('traffic', read)
+  }
+  await flushPromises()
+  return made
+}
+
+const card = (wrapper: Awaited<ReturnType<typeof dashboard>>['wrapper'], title: string) =>
+  wrapper.findAll('.ofo-card').find((each) => each.find('.ofo-card__title').text() === title)
+
+test('the five busiest are listed and a held one says so', async () => {
+  const { wrapper, errors } = await busy(
+    [
+      [device(1), 'lan0', 10, 1],
+      [device(2), 'lan0', 412.6, 3.1],
+      [device(3), 'lan0', 1.2, 27.4],
+      [device(4), 'lan0', 0.04, 0],
+      [device(5), 'lan0', 60, 2],
+      [device(6), 'iot', 0, 0],
+      [device(7), 'lan0', 0, 0, 3 * 3_600_000],
+    ],
+    lined(900, 110, [throttle(device(3), 25, 3_600_000), throttle(device(7), 10)]),
+  )
+  const busiest = card(wrapper, 'Busiest devices')
+  expect(busiest?.findAll('thead th').map((head) => head.text())).toEqual(['Device', 'Address', 'Down', 'Up'])
+  const cells = busiest?.findAll('tbody tr').map((row) => row.findAll('td').map((cell) => cell.text().replace(/\s+/g, ' ')))
+  expect(cells).toEqual([
+    [device(2), '—', '412.6 Mbit/s', '3.1 Mbit/s'],
+    ['nasHeld to 25%', '192.168.1.3', '1.2 Mbit/s', '27.4 Mbit/s'],
+    [device(5), '—', '60.0 Mbit/s', '2.0 Mbit/s'],
+    [device(1), '—', '10.0 Mbit/s', '1.0 Mbit/s'],
+    [device(4), '—', '40.0 kbit/s', '0'],
+  ])
+  // The name, and beside it (set apart by the page's layout) what is said of a held device.
+  const nas = busiest?.findAll('tbody tr')[1]?.find('td')
+  expect([nas?.find('span').text(), nas?.find('.ofo-pill').text()]).toEqual(['nas', 'Held to 25%'])
+  expect(busiest?.findAll('.ofo-pill')).toHaveLength(1)
+  // Beneath the chart, above the interfaces.
+  const blocks = wrapper.findAll('.dash > *').map((block) => (block.classes().includes('ofo-card') ? block.find('.ofo-card__title').text() : block.classes()[0]))
+  expect(blocks.slice(1, 5)).toEqual(['ofo-grid', 'ofo-chart', 'Busiest devices', 'ofo-grid'])
+  expect(errors).toEqual([])
+})
+
+test('the link says how many devices there are', async () => {
+  const many = await busy([
+    [device(1), 'lan0', 10, 1],
+    [device(2), 'lan0', 5, 1],
+    [device(7), 'lan0', 0, 0, 3 * 3_600_000],
+  ], lined(900, 110, [throttle(device(7), 10)]))
+  // The one that is held and away is listed on Traffic and is not one of those here.
+  const link = card(many.wrapper, 'Busiest devices')?.find('a.dash__more')
+  expect([link?.text(), link?.attributes('href')]).toEqual(['All 2 devices', '/traffic'])
+  const one = await busy([[device(1), 'lan0', 10, 1]])
+  expect(card(one.wrapper, 'Busiest devices')?.find('a.dash__more').text()).toBe('1 device')
+})
+
+test('with no device there is no card', async () => {
+  // Before the first read, with a read of nobody, and with only a device that is away.
+  expect(card((await busy(null)).wrapper, 'Busiest devices')).toBeUndefined()
+  expect(card((await busy([])).wrapper, 'Busiest devices')).toBeUndefined()
+  const away = await busy([[device(7), 'lan0', 0, 0, 3 * 3_600_000]], lined(900, 110, [throttle(device(7), 10)]))
+  expect(card(away.wrapper, 'Busiest devices')).toBeUndefined()
+  expect(away.errors).toEqual([])
+})
+
+test('the dashboard follows traffic while it is shown', async () => {
+  const { wrapper, router, routes } = await busy([[device(1), 'lan0', 10, 1]])
+  expect(router.open('traffic')).toHaveLength(1)
+  await routes.push('/leases')
+  await flushPromises()
+  expect(wrapper.find('h1').text()).toBe('Leases')
+  expect(router.open('traffic')).toHaveLength(0)
+})
+
+test('the tiles say how full the line is, and the line’s chart draws its speeds where they fit', async () => {
+  const router = signedIn()
+  // The router kept ten minutes at 8 Mbit/s down and 0.8 up, on a line said to carry 10 and 1.
+  router.historyNow = [kept('ppp-wan0', 600), kept('p1', 600)]
+  const { wrapper } = await panelAt('/', router)
+  const two = twoWans()
+  const line = two.wans[0]
+  if (line !== undefined) {
+    Object.assign(line, { line: true, lineDownloadKbit: 10_000, lineUploadKbit: 1_000 })
+  }
+  router.push('state', two)
+  const at = (second: number) => counters(BigInt(UPTIME_MS + second * 1_000), [['ppp-wan0', BigInt(UPTIME_SECS + second) * 1_000_000n, BigInt(UPTIME_SECS + second) * 100_000n]])
+  router.push('counters', at(1))
+  router.push('counters', at(2))
+  await flushPromises()
+  const feet = wrapper.findAll('.ofo-stat').slice(0, 2).map((tile) => tile.find('.ofo-stat__foot').text())
+  expect(feet).toEqual(['80% of the line · peak 8.0 Mbit/s in the last hour', '80% of the line · peak 800.0 kbit/s in the last hour'])
+  // The scale is the data's, 10 Mbit/s at its top: both of the line's speeds lie within it.
+  const [first, second] = wrapper.findAll('.ofo-chart')
+  expect(first?.findAll('g.rule text').map((text) => text.text())).toEqual(['line down', 'line up'])
+  // The other WAN is not the line, and has no rule.
+  expect(second?.find('g.rule').exists()).toBe(false)
+  // A line said to carry far more than the hour has seen is not drawn, and does not flatten it.
+  const faster = twoWans()
+  const fast = faster.wans[0]
+  if (fast !== undefined) {
+    Object.assign(fast, { line: true, lineDownloadKbit: 900_000, lineUploadKbit: 5_000 })
+  }
+  router.push('state', faster)
+  await flushPromises()
+  expect(wrapper.findAll('.ofo-chart')[0]?.findAll('g.rule text').map((text) => text.text())).toEqual(['line up'])
+  expect(wrapper.findAll('.ofo-chart')[0]?.findAll('.ofo-chart__level').map((level) => level.text())).toEqual(['0', '2.5', '5', '7.5', '10'])
 })

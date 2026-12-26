@@ -12,12 +12,17 @@ import {
   EventSchema,
   PortUseKind,
   StateSchema,
+  ThrottleIdle,
+  ThrottleSchema,
+  TrafficSchema,
   WanKind,
   WanPhase,
   type Config,
   type Counters,
   type Event,
   type State,
+  type Throttle,
+  type Traffic,
 } from '@openfeo/client'
 
 /** 7 November 2026, 09:14:22, in whatever zone the test runs in. */
@@ -221,4 +226,64 @@ export function routerConfig(): Config {
     ],
     firewall: { portForwards: [{ name: 'lan-http', proto: 'tcp', port: 8080, to: '192.168.1.10' }] },
   })
+}
+
+// ---- Who is using the line (SPEC §7.5): the mockup's line, 900 Mbit/s down and 110 up ----
+
+const MBIT = 1_000_000
+
+/** The fixture's router with its WAN marked as the line, and what the config says it carries in Mbit/s. */
+export function lined(down?: number, up?: number, throttles: Throttle[] = []): State {
+  const made = state()
+  const wan = made.wans[0]
+  if (wan !== undefined) {
+    wan.line = true
+    if (down !== undefined) {
+      wan.lineDownloadKbit = down * 1000
+    }
+    if (up !== undefined) {
+      wan.lineUploadKbit = up * 1000
+    }
+  }
+  made.throttles = throttles
+  return made
+}
+
+/**
+ * A throttle at a share of the mockup's line, with `leftMs` to go when the router has been up
+ * UPTIME_SECS (absent for one with no end); one that is idle holds no caps.
+ */
+export function throttle(mac: string, percent: number, leftMs?: number, idle = ThrottleIdle.UNSPECIFIED): Throttle {
+  const inForce = idle === ThrottleIdle.UNSPECIFIED
+  return create(ThrottleSchema, {
+    mac,
+    percent,
+    ...(leftMs === undefined ? {} : { endsUptimeMs: BigInt(UPTIME_SECS * 1000 + leftMs) }),
+    downBps: inForce ? BigInt(900 * MBIT * percent) / 100n : 0n,
+    upBps: inForce ? BigInt(110 * MBIT * percent) / 100n : 0n,
+    idle,
+  })
+}
+
+/** A device, the rates it is moving at in Mbit/s, and how long ago it last moved (`null` for never). */
+export type Device = [mac: string, lan: string, down: number, up: number, seenAgoMs?: number | null]
+
+/**
+ * Two reads of the devices' counters a second apart, the later at `endMs` on the router's boot
+ * clock (its uptime at NOW unless said), between which each device moved what its rate says:
+ * what the router pushes, and the panel makes the rates of.
+ */
+export function reads(devices: Device[], endMs = UPTIME_SECS * 1000): [Traffic, Traffic] {
+  const at = (ms: number, part: number) =>
+    create(TrafficSchema, {
+      monotonicMs: BigInt(ms),
+      devices: devices.map(([mac, lan, down, up, seenAgoMs = 0]) => ({
+        mac,
+        lan,
+        downBytes: BigInt(Math.round(1_000_000_000 + (down * MBIT * part) / 8)),
+        upBytes: BigInt(Math.round(1_000_000 + (up * MBIT * part) / 8)),
+        ...(seenAgoMs === null ? {} : { seenMonotonicMs: BigInt(endMs - seenAgoMs) }),
+      })),
+    })
+  return [at(endMs - 1000, 0), at(endMs, 1)]
 }

@@ -21,6 +21,7 @@ import Logs from './pages/Logs.vue'
 import Ports from './pages/Ports.vue'
 import Routes from './pages/Routes.vue'
 import System from './pages/System.vue'
+import Traffic from './pages/Traffic.vue'
 import Wan from './pages/Wan.vue'
 import type { PanelSession, Screen } from './session'
 import Shell from './Shell.vue'
@@ -38,6 +39,7 @@ export const PAGES = {
   wan: '/wan',
   lan: '/lan',
   leases: '/leases',
+  traffic: '/traffic',
   firewall: '/firewall',
   dns: '/dns',
   routes: '/routes',
@@ -70,6 +72,7 @@ export function panelRoutes(session: PanelSession, history: RouterHistory = crea
           { path: 'wan/:name?', component: Wan },
           { path: 'lan/:name?', component: Lan },
           { path: 'leases', component: Leases },
+          { path: 'traffic', component: Traffic },
           { path: 'firewall', component: Firewall },
           { path: 'dns', component: Dns },
           { path: 'routes', component: Routes },
