@@ -76,10 +76,10 @@ fn may_run(subsystem: Subsystem, nft_ok_this_pass: bool) -> bool {
     subsystem != Subsystem::Sysctl || nft_ok_this_pass
 }
 
-/// Whether a failure of `subsystem` puts the whole loop to sleep before its next pass. The
-/// traffic tables' does not (SPEC §7.5: a fault in the counting never costs a packet): a new
-/// route or a changed firewall is applied as it comes, and a refused traffic batch is tried
-/// again on [`TrafficRetry`]'s clock.
+/// Whether a failure of `subsystem` has the whole loop wait before its next pass, unless the
+/// World changes first. The traffic tables' does not (SPEC §7.5: a fault in the counting never
+/// costs a packet): what the kernel says of its links and routes is followed as it comes, and a
+/// refused traffic batch is tried again on [`TrafficRetry`]'s clock.
 fn holds_the_loop(subsystem: Subsystem) -> bool {
     subsystem != Subsystem::Traffic
 }
@@ -787,6 +787,7 @@ async fn health_events_task(
 /// contexts, one for the firewall and one for the traffic tables), so its first pass applies
 /// the ruleset and the traffic tables once and adopts everything else.
 struct Appliers {
+    nl: Netlink,
     links: LinksApplier,
     routing: RoutingApplier,
     nft: NftApplier,
@@ -794,11 +795,24 @@ struct Appliers {
     traffic: TrafficApplier,
 }
 
+/// What the apply loop runs: the router's appliers, or in a test ones that fail when told to.
+trait Apply {
+    /// One subsystem's pass; the operation count on success.
+    fn run(
+        &mut self,
+        subsystem: Subsystem,
+        world: &World,
+        cache: &Cache,
+        desired_nft: &DesiredNft,
+    ) -> impl Future<Output = Result<usize, ApplyError>> + Send;
+}
+
 impl Appliers {
-    fn new(ipv6_secret: Option<[u8; 16]>) -> Result<Self, TaskError> {
+    fn new(nl: Netlink, ipv6_secret: Option<[u8; 16]>) -> Result<Self, TaskError> {
         let context =
             || Nft::new().map_err(|err| TaskError::from(format!("libnftables context: {err}")));
         Ok(Appliers {
+            nl,
             links: ipv6_secret.map_or_else(LinksApplier::new, LinksApplier::with_ipv6_secret),
             routing: RoutingApplier::new(),
             nft: NftApplier::new(context()?),
@@ -806,16 +820,17 @@ impl Appliers {
             traffic: TrafficApplier::new(context()?),
         })
     }
+}
 
-    /// One subsystem's pass; the operation count on success.
+impl Apply for Appliers {
     async fn run(
         &mut self,
         subsystem: Subsystem,
         world: &World,
         cache: &Cache,
-        nl: &Netlink,
         desired_nft: &DesiredNft,
     ) -> Result<usize, ApplyError> {
+        let nl = &self.nl;
         let report = match subsystem {
             Subsystem::Links => {
                 self.links
@@ -843,19 +858,34 @@ impl Appliers {
     }
 }
 
-/// The reconcile/apply loop (SPEC §6.2): on every World or cache change, one pass over
-/// [`APPLY_ORDER`]; sysctl only after the ruleset applied in the same pass. Whether the kernel
-/// has the traffic tables and caps is written back to the World when it changes
-/// ([`outcome_to_publish`]), which is the one fact this loop publishes.
+/// [`apply_loop`] with the router's own appliers.
 async fn apply_task(
-    mut world_rx: WorldRx,
-    mut cache_rx: watch::Receiver<Arc<Cache>>,
+    world_rx: WorldRx,
+    cache_rx: watch::Receiver<Arc<Cache>>,
     nl: Netlink,
     health: HealthTracker,
     ipv6_secret: Option<[u8; 16]>,
     publisher: Arc<Publisher>,
 ) -> Result<(), TaskError> {
-    let mut appliers = Appliers::new(ipv6_secret)?;
+    let appliers = Appliers::new(nl, ipv6_secret)?;
+    apply_loop(appliers, world_rx, cache_rx, health, publisher).await
+}
+
+/// The reconcile/apply loop (SPEC §6.2): on every World or cache change, one pass over
+/// [`APPLY_ORDER`]; sysctl only after the ruleset applied in the same pass. Whether the kernel
+/// has the traffic tables and caps is written back to the World when it changes
+/// ([`outcome_to_publish`]), which is the one fact this loop publishes.
+///
+/// A pass that failed is tried again after a wait, twice the last up to [`MAX_APPLY_BACKOFF`],
+/// and at once when the World changes: what changed may be what it failed for, and is owed to
+/// every other applier either way. Only a wait that ran its length lengthens the next.
+async fn apply_loop(
+    mut appliers: impl Apply,
+    mut world_rx: WorldRx,
+    mut cache_rx: watch::Receiver<Arc<Cache>>,
+    health: HealthTracker,
+    publisher: Arc<Publisher>,
+) -> Result<(), TaskError> {
     let mut backoff = Duration::from_secs(1);
     let mut traffic_retry = TrafficRetry::default();
     let mut announced = false;
@@ -880,9 +910,7 @@ async fn apply_task(
             }
             let result = {
                 let _in_flight = health.begin(subsystem);
-                appliers
-                    .run(subsystem, &world, &cache, &nl, &desired_nft)
-                    .await
+                appliers.run(subsystem, &world, &cache, &desired_nft).await
             };
             if subsystem == Subsystem::Traffic {
                 traffic = Some(result.as_ref().map(drop).map_err(drop));
@@ -925,8 +953,12 @@ async fn apply_task(
             publisher.update(|world| world.traffic_applied = outcome);
         }
         if failed {
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(MAX_APPLY_BACKOFF);
+            tokio::select! {
+                () = tokio::time::sleep(backoff) => {
+                    backoff = (backoff * 2).min(MAX_APPLY_BACKOFF);
+                }
+                changed = world_rx.changed() => changed.map_err(|_| "world publisher gone")?,
+            }
             continue;
         }
         backoff = Duration::from_secs(1);
@@ -1237,5 +1269,123 @@ mod tests {
         assert_eq!(outcome_to_publish(Applied, Err(())), Some(Refused));
         assert_eq!(outcome_to_publish(Refused, Err(())), None);
         assert_eq!(outcome_to_publish(Refused, Ok(())), Some(Applied));
+    }
+
+    // --- the loop itself --------------------------------------------------------------------
+
+    /// One applier's pass: when, which, and how many devices the World it was given held.
+    type Pass = (Duration, Subsystem, usize);
+
+    /// Appliers that do nothing, one of which always fails.
+    struct Scripted {
+        began: Instant,
+        failing: Subsystem,
+        passes: Arc<std::sync::Mutex<Vec<Pass>>>,
+    }
+
+    impl Apply for Scripted {
+        fn run(
+            &mut self,
+            subsystem: Subsystem,
+            world: &World,
+            _cache: &Cache,
+            _desired_nft: &DesiredNft,
+        ) -> impl Future<Output = Result<usize, ApplyError>> + Send {
+            let pass = (self.began.elapsed(), subsystem, world.holds.len());
+            self.passes.lock().unwrap().push(pass);
+            std::future::ready(if self.failing == subsystem {
+                Err(ApplyError::Unresolvable("scripted".to_owned()))
+            } else {
+                Ok(0)
+            })
+        }
+    }
+
+    /// The loop over [`Scripted`] appliers, on tokio's paused clock.
+    struct Loop {
+        publisher: Arc<Publisher>,
+        passes: Arc<std::sync::Mutex<Vec<Pass>>>,
+        _cache: watch::Sender<Arc<Cache>>,
+    }
+
+    impl Loop {
+        fn start(failing: Subsystem) -> Loop {
+            let world = World::new(Config::default(), PortMap::default());
+            let (publisher, world_rx) = Publisher::new(world);
+            let publisher = Arc::new(publisher);
+            let (cache, cache_rx) = watch::channel(Arc::new(Cache::default()));
+            let passes = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let appliers = Scripted {
+                began: Instant::now(),
+                failing,
+                passes: passes.clone(),
+            };
+            tokio::spawn(apply_loop(
+                appliers,
+                world_rx,
+                cache_rx,
+                HealthTracker::new(),
+                publisher.clone(),
+            ));
+            Loop {
+                publisher,
+                passes,
+                _cache: cache,
+            }
+        }
+
+        fn hold(&self, devices: u8) {
+            let holds = (0..devices)
+                .map(|n| {
+                    let hold = openfeo_world::HoldFact {
+                        percent: 25,
+                        ends_boot_ms: None,
+                    };
+                    (MacAddr([0x02, 0, 0, 0, 0, n]), hold)
+                })
+                .collect();
+            self.publisher.update(|world| world.holds = Arc::new(holds));
+        }
+
+        /// The passes of `subsystem` so far: the second each began in, and the devices held.
+        fn passes(&self, of: Subsystem) -> Vec<(u64, usize)> {
+            let passes = self.passes.lock().unwrap();
+            passes
+                .iter()
+                .filter(|(_, subsystem, _)| *subsystem == of)
+                .map(|(at, _, held)| (at.as_secs(), *held))
+                .collect()
+        }
+    }
+
+    /// A failed pass is tried again after 1, 2, 4 and 8 seconds, and at once when the World
+    /// changes (SPEC §6.2). A throttle asked for in the middle of such a wait is said to be in
+    /// force from its publication, and one lifted is said to be gone: the kernel has to hear of
+    /// both then and not when the wait is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_world_does_not_wait_out_another_appliers_failure() {
+        let router = Loop::start(Subsystem::Links);
+        tokio::time::sleep(Duration::from_millis(8_500)).await;
+        // The first pass says in the World that the traffic tables are there, which is a change.
+        let waits = [(0, 0), (0, 0), (1, 0), (3, 0), (7, 0)];
+        assert_eq!(router.passes(Subsystem::Links), waits);
+        let quiet = router.passes(Subsystem::Traffic).len();
+
+        router.hold(2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(router.passes(Subsystem::Traffic)[quiet..], [(8, 2)], "held");
+        router.hold(1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            router.passes(Subsystem::Traffic)[quiet..],
+            [(8, 2), (8, 1)],
+            "and let go"
+        );
+        // Being woken early makes no wait longer: 8 seconds from the last pass, and then 16.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(
+            router.passes(Subsystem::Links)[waits.len()..],
+            [(8, 2), (8, 1), (16, 1), (32, 1)]
+        );
     }
 }
