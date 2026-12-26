@@ -148,9 +148,14 @@ export function ordered(rows: readonly DeviceRow[]): DeviceRow[] {
   })
 }
 
-/** A row as it was, with nothing moving: what a device that has gone keeps its place as. */
+/**
+ * A row as it was, with nothing moving and held to nothing: what a device that has gone keeps
+ * its place as. The router lists every held device, so one it does not list is not held: it was
+ * let go, or its throttle ran out, since the row was made.
+ */
 function still(row: DeviceRow): DeviceRow {
-  const stopped: DeviceRow = { ...row, downBps: 0, upBps: 0 }
+  const { mac, name, named, address, lan } = row
+  const stopped: DeviceRow = { mac, name, named, address, lan, downBps: 0, upBps: 0 }
   if (row.downShare !== undefined) {
     stopped.downShare = 0
   }
@@ -163,7 +168,7 @@ function still(row: DeviceRow): DeviceRow {
 /**
  * `rows` in the order of the hardware addresses in `order`, with any that are not in it at the
  * end, as they came. A device in `order` that has no row now keeps its place as `last` has it,
- * with nothing moving: a row that left while the order was held would move every row beneath
+ * with nothing moving and no throttle: a row that left while the order was held would move every row beneath
  * it up by one, under the pointer. One that `last` does not have either has no place to keep.
  */
 export function kept(order: readonly string[], rows: readonly DeviceRow[], last: ReadonlyMap<string, DeviceRow> = new Map()): DeviceRow[] {

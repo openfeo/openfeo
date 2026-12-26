@@ -2,7 +2,7 @@
 <!-- Copyright (C) 2026 Andrew Newton -->
 <script setup lang="ts">
 import { OfoButton, OfoDataTable, OfoEmpty, OfoInput, OfoMeter, OfoPageHeader, OfoSegmented, OfoSkeleton, OfoStatTile } from '@openfeo/ui'
-import { computed, inject, onBeforeUnmount, ref } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 
 import { LIVE } from '../live'
@@ -60,12 +60,24 @@ function settle(): void {
   if (!over && !within) {
     held.value = null
     heldFrom = new Map()
-  } else if (held.value === null) {
+  } else if (held.value === null && live.deviceRates.value !== null) {
+    // One read gives no rate, and rows with no rates are in no order worth holding: a page that
+    // opens under the pointer takes its order a second later, from the first ones.
     const rows = ordered(all.value ?? [])
     heldFrom = new Map(rows.map((row) => [row.mac, row]))
     held.value = rows.map((row) => row.mac)
   }
 }
+watch(() => live.deviceRates.value !== null, settle)
+// A table that leaves the page (the connection is lost, or the last device goes) tells nobody
+// that the pointer and the focus have left it.
+watch(table, (now) => {
+  if (now === null) {
+    over = false
+    within = false
+    settle()
+  }
+})
 function pointer(now: boolean): void {
   over = now
   settle()

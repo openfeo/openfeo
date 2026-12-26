@@ -394,6 +394,70 @@ test('a click does not hold the rows once the pointer has gone', async () => {
   expect(order(wrapper)).toEqual([NAS, GAMES, TV])
 })
 
+test('a device let go under the pointer is shown let go, though the router no longer lists it', async () => {
+  const { wrapper, router } = await page()
+  await wrapper.find('.traffic__hold').trigger('pointerenter')
+  await lift(rowOf(wrapper, TV))?.trigger('click')
+  await flushPromises()
+  expect(router.calls.lifted).toEqual([TV])
+  // The tv is away: the router listed it for its throttle alone, and lists it no more.
+  router.push('state', lined(900, 110, [throttle(NAS, 25, HOUR + 42 * MINUTE + 30_000)]))
+  for (const read of reads([[NAS, 'lan0', 1.2, 27.4], [GAMES, 'lan0', 412.6, 3.1]], UPTIME_MS + 2000)) {
+    router.push('traffic', read)
+  }
+  await flushPromises()
+  // Its row keeps its place under the pointer and says nothing of a throttle.
+  expect(order(wrapper)).toEqual([GAMES, NAS, TV])
+  const row = rowOf(wrapper, TV)
+  expect(row.classes()).toEqual([])
+  expect(row.find('.traffic__held').exists()).toBe(false)
+  expect(pressed(row)).toEqual(['false', 'false', 'false', 'false'])
+  expect(lift(row)).toBeUndefined()
+  expect(row.find('.traffic__mac').text()).toBe(TV)
+  await wrapper.find('.traffic__hold').trigger('pointerleave')
+  expect(order(wrapper)).toEqual([GAMES, NAS])
+})
+
+test('a pointer already on the table as the page opens holds the rows in the order of their first rates', async () => {
+  const { wrapper, router } = await page({ devices: null })
+  const [first, second] = reads(HOME)
+  router.push('traffic', first!)
+  await flushPromises()
+  // One read gives no rate: there is no order yet that is worth holding.
+  await wrapper.find('.traffic__hold').trigger('pointerenter')
+  router.push('traffic', second!)
+  await flushPromises()
+  expect(order(wrapper)).toEqual([GAMES, NAS, TV])
+  // From then on they hold still.
+  for (const read of reads([[NAS, 'lan0', 1.2, 99], [TV, 'lan0', 0, 0, 3 * HOUR + 20 * MINUTE], [GAMES, 'lan0', 100, 3.1]], UPTIME_MS + 2000)) {
+    router.push('traffic', read)
+  }
+  await flushPromises()
+  expect(order(wrapper)).toEqual([GAMES, NAS, TV])
+  await wrapper.find('.traffic__hold').trigger('pointerleave')
+  expect(order(wrapper)).toEqual([NAS, GAMES, TV])
+})
+
+test.each([
+  ['the pointer', async (wrapper: VueWrapper) => wrapper.find('.traffic__hold').trigger('pointerenter')],
+  ['the keyboard', async (wrapper: VueWrapper) => focus(share(rowOf(wrapper, GAMES), 25))],
+])('rows held by %s are free again once the table has gone from under it', async (_, hold) => {
+  const { wrapper, router } = await page()
+  await hold(wrapper)
+  router.setConnection('reconnecting')
+  await flushPromises()
+  // A table that is taken away tells nobody that the pointer has left it.
+  expect(wrapper.find('.traffic__hold').exists()).toBe(false)
+  router.setConnection('open')
+  router.push('state', HELD())
+  router.push('leases', TABLE)
+  for (const read of reads([[NAS, 'lan0', 1.2, 99], [PHONE, 'lan0', 500, 1]], UPTIME_MS + MINUTE)) {
+    router.push('traffic', read)
+  }
+  await flushPromises()
+  expect(order(wrapper)).toEqual([NAS, PHONE])
+})
+
 test('a device with no lease has its MAC and its LAN', async () => {
   const { wrapper } = await page({ devices: [[PHONE, 'iot', 3, 1]] })
   const phone = rowOf(wrapper, PHONE)
