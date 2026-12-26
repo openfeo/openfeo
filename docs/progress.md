@@ -447,7 +447,7 @@ first, each with its rates and a bar for its share of the line, four shares to p
 and 75 percent), a choice above the table of temporary, for some hours, or permanent, and rows
 that keep their places while a pointer is over them. The dashboard says how full the line is,
 draws its speeds across the chart and lists the busiest devices, and the WAN page has the line's
-speed, typed in Mbit/s. Proven by 1472 unit tests on the Rust side and 754 on the web side, and
+speed, typed in Mbit/s. Proven by 1478 unit tests on the Rust side and 761 on the web side, and
 by 239 harness scenarios in all, twenty-one of them new: eight in the sandboxed `nft` suite hold
 the tables to a real kernel, and thirteen are `m4`'s (62 in all), eleven asking from the LAN (a
 device counted through the WAN and one at home not, a throttle holding both ways within 15% of
@@ -465,7 +465,16 @@ as it was for ever. It now waits on a clock of its own that nothing else waits f
 applier forgets what it thought the kernel held, so that its next pass makes the tables anew; a
 sandbox scenario takes the tables from under the applier and failed before the fix. The review
 also found that a device the router forgot while the rows were held moved every row beneath it
-up by one under the pointer; its row now keeps its place until the order is let go.
+up by one under the pointer; its row now keeps its place until the order is let go. A second
+review, of the pull request, found six things, fixed there too. Three were in that holding of the
+rows: a device let go under the pointer still read as held once the router had forgotten it, a
+page that opened under the pointer held the rows in the order they had before there was any rate,
+and a table that a lost connection took from under the pointer came back in its old order. A key
+that pressed a share or Lift lost its place in the table. A throttles file that could not be
+written was not tried again, so that what was let go came back at the next restart. And the apply
+loop slept through a failed pass's wait where SPEC §6.2 has a changed World retry at once, so that
+on a router with one failing applier a throttle read as in force, or as lifted, up to thirty
+seconds before it was.
 
 ## Follow-ups
 

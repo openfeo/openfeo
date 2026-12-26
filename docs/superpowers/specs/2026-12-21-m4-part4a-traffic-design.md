@@ -579,7 +579,8 @@ And what it left open:
   line's speed is not known. Throttled devices that are away come last.
 - **Holding still.** While the pointer is over the table or the keyboard's focus is in it, the
   rows keep their order; the numbers go on changing, and a device that appears is added at the
-  end. The order is taken up again when both have left.
+  end. The order is taken up again when both have left, or when the table itself goes. The order
+  held is one made from rates: a page that opens under the pointer takes it from the first ones.
 - **The tiles.** Download and Upload are the sums of the rows, so they are what devices are
   moving; the dashboard's are the WAN's own counters and include the router's own traffic.
 - **A click on a percent** calls `ThrottleDevice` with the choice above the table (Temporary and
