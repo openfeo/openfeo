@@ -84,6 +84,7 @@ across, the working answer lives in `additions.css` or in a component, as noted.
   the guideline should say whether a rule may ever stretch the scale (here it may not).
 - The Segmented guideline has one size and no disabled state, and describes a choice of view.
   In a table's row it is four things to do to that row: `OfoSegmented` takes `small`
-  (`ofo-seg--sm`) and `disabled`, says every click (the pressed option's too) and presses
-  nothing when its value is empty. The guideline should say whether that use is a Segmented
+  (`ofo-seg--sm`), `disabled` and `busy` (looks the same, but the buttons say `aria-disabled`,
+  so that the one a key pressed keeps the focus until the answer), says every click (the
+  pressed option's too) and presses nothing when its value is empty. The guideline should say whether that use is a Segmented
   at all, or wants a component of its own.

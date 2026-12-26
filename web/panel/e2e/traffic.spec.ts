@@ -194,8 +194,10 @@ test('who is using the line', async ({ page, baseURL }) => {
 
   // 6. Let go: the row says nothing of a throttle, and the rate is back where it was offered.
   await expect(row(page).locator('.traffic__held')).toHaveText(/^Held to 25% · 10 down \/ 2 up at most · (2 h|1 h 5\d min) left$/)
-  await row(page).getByRole('button', { name: 'Lift' }).click()
+  // By a key, whose focus is still in the row when the Lift it was on has gone.
+  await row(page).getByRole('button', { name: 'Lift' }).press('Enter')
   await expect(row(page).locator('.traffic__held')).toHaveCount(0)
+  await expect(row(page).locator('.traffic__throttle')).toBeFocused()
   await expect(row(page).getByRole('button', { name: 'Lift' })).toHaveCount(0)
   await expect(row(page).getByRole('button', { name: '25%' })).toHaveAttribute('aria-pressed', 'false')
   await expect(row(page)).not.toHaveClass(/ofo-table__row--held/)

@@ -730,6 +730,22 @@ test('a disabled control says nothing and keeps what is pressed', async () => {
   expect(choice.emitted('update:modelValue')).toBeUndefined()
 })
 
+test('a busy control says nothing, keeps what is pressed, and can keep the focus', async () => {
+  const choice = mount(OfoSegmented, { props: { label: 'Throttle nas', modelValue: '25', options: SHARES, busy: true } })
+  const buttons = choice.findAll('button')
+  // A button that is `disabled` drops the focus it had; one that says it is does not.
+  expect(buttons.map((button) => [button.attributes('disabled'), button.attributes('aria-disabled')])).toEqual(SHARES.map(() => [undefined, 'true']))
+  expect(buttons.map((button) => button.attributes('aria-pressed'))).toEqual(['false', 'true', 'false', 'false'])
+  for (const button of buttons) {
+    await button.trigger('click')
+  }
+  expect(choice.emitted('update:modelValue')).toBeUndefined()
+  await choice.setProps({ busy: false })
+  expect(choice.findAll('button').every((button) => button.attributes('aria-disabled') === undefined)).toBe(true)
+  await choice.findAll('button')[3]?.trigger('click')
+  expect(choice.emitted('update:modelValue')).toEqual([['75']])
+})
+
 test('the icon Traffic is found by is there', () => {
   const icon = mount(OfoIcon, { props: { name: 'gauge' } })
   expect(icon.element.childElementCount).toBeGreaterThan(0)

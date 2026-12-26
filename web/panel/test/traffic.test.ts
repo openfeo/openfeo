@@ -102,6 +102,12 @@ const said = (wrapper: VueWrapper) => wrapper.findAll('.traffic__choice > span')
 /** What the router refused of a row, as it is said beneath it. */
 const refusal = (row: DOMWrapper<Element>) => row.find('.traffic__refused [role="alert"]')
 
+/** Whether a control says it is waiting. It is never `disabled` for that, which would drop the keyboard's focus. */
+const waits = (control: DOMWrapper<Element> | undefined) => {
+  expect(control?.attributes('disabled')).toBeUndefined()
+  return control?.attributes('aria-disabled') === 'true'
+}
+
 /** Put the focus on something, as a key would. */
 const focus = (on: DOMWrapper<Element>) => (on.element as HTMLElement).focus()
 
@@ -205,14 +211,14 @@ test('the row is busy until the answer, and what is pressed comes from the state
   await share(rowOf(wrapper, GAMES), 25).trigger('click')
   await flushPromises()
   // Its own controls wait; the other rows' do not.
-  expect(shares(rowOf(wrapper, GAMES)).every((button) => button.attributes('disabled') !== undefined)).toBe(true)
-  expect(shares(rowOf(wrapper, NAS)).every((button) => button.attributes('disabled') === undefined)).toBe(true)
+  expect(shares(rowOf(wrapper, GAMES)).map(waits)).toEqual([true, true, true, true])
+  expect(shares(rowOf(wrapper, NAS)).map(waits)).toEqual([false, false, false, false])
   // A second click while it waits asks nothing more.
   await share(rowOf(wrapper, GAMES), 50).trigger('click')
   expect(router.calls.throttled).toEqual([[GAMES, 25, 7200]])
   release()
   await flushPromises()
-  expect(shares(rowOf(wrapper, GAMES)).every((button) => button.attributes('disabled') === undefined)).toBe(true)
+  expect(shares(rowOf(wrapper, GAMES)).map(waits)).toEqual([false, false, false, false])
   // The router answered, and has not yet said the throttle in its state: nothing is pressed.
   expect(pressed(rowOf(wrapper, GAMES))).toEqual(['false', 'false', 'false', 'false'])
   expect(rowOf(wrapper, GAMES).classes()).toEqual([])
@@ -265,11 +271,14 @@ test('Lift asks for the lift', async () => {
   await flushPromises()
   expect(router.calls.lifted).toEqual([NAS])
   // The row waits for the answer, its Lift included.
-  expect(lift(rowOf(wrapper, NAS))?.attributes('disabled')).toBeDefined()
-  expect(shares(rowOf(wrapper, NAS)).every((button) => button.attributes('disabled') !== undefined)).toBe(true)
+  expect(waits(lift(rowOf(wrapper, NAS)))).toBe(true)
+  expect(shares(rowOf(wrapper, NAS)).map(waits)).toEqual([true, true, true, true])
+  // A second click while it waits asks nothing more.
+  await lift(rowOf(wrapper, NAS))?.trigger('click')
+  expect(router.calls.lifted).toEqual([NAS])
   release()
   await flushPromises()
-  expect(lift(rowOf(wrapper, NAS))?.attributes('disabled')).toBeUndefined()
+  expect(waits(lift(rowOf(wrapper, NAS)))).toBe(false)
   // It is held until the state says it is not.
   expect(rowOf(wrapper, NAS).classes()).toEqual(['ofo-table__row--held'])
   router.push('state', lined(900, 110, [throttle(TV, 10)]))
@@ -456,6 +465,38 @@ test.each([
   }
   await flushPromises()
   expect(order(wrapper)).toEqual([NAS, PHONE])
+})
+
+test('a Lift that goes with its throttle leaves the keyboard in its row', async () => {
+  const { wrapper, router } = await page()
+  focus(lift(rowOf(wrapper, NAS))!)
+  await lift(rowOf(wrapper, NAS))?.trigger('click')
+  await flushPromises()
+  router.push('state', lined(900, 110, [throttle(TV, 10)]))
+  for (const read of reads([[NAS, 'lan0', 1.2, 99], [TV, 'lan0', 0, 0, 3 * HOUR + 20 * MINUTE], [GAMES, 'lan0', 100, 3.1]], UPTIME_MS + 2000)) {
+    router.push('traffic', read)
+  }
+  await flushPromises()
+  expect(lift(rowOf(wrapper, NAS))).toBeUndefined()
+  // Not on a button: Enter pressed once more does nothing to the device. Tab goes on from here.
+  expect(document.activeElement).toBe(rowOf(wrapper, NAS).find('.traffic__throttle').element)
+  // The keyboard is still in the table, so the rows still hold their places.
+  expect(order(wrapper)).toEqual([GAMES, NAS, TV])
+  focus(wrapper.find('.traffic__filter'))
+  await flushPromises()
+  expect(order(wrapper)).toEqual([NAS, GAMES, TV])
+})
+
+test('a throttle that goes while the focus is somewhere else moves no focus', async () => {
+  const { wrapper, router } = await page()
+  for (const on of [wrapper.find('.traffic__filter'), share(rowOf(wrapper, NAS), 25), lift(rowOf(wrapper, TV))!]) {
+    router.push('state', HELD())
+    await flushPromises()
+    focus(on)
+    router.push('state', lined(900, 110, [throttle(TV, 10)]))
+    await flushPromises()
+    expect(document.activeElement).toBe(on.element)
+  }
 })
 
 test('a device with no lease has its MAC and its LAN', async () => {

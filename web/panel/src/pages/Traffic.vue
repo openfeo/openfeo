@@ -110,6 +110,17 @@ const cells = computed(() => shown.value.map((row) => ({ mac: row.mac, address: 
 const devices = computed(() => new Map(shown.value.map((row) => [row.mac, row])))
 const NOBODY: DeviceRow = { mac: '', name: '', named: false, address: '', lan: '', downBps: 0, upBps: 0 }
 const deviceOf = (row: Record<string, string>) => devices.value.get(row.mac ?? '') ?? NOBODY
+/**
+ * A throttle that goes takes its Lift with it. The keyboard's focus, if it is on that Lift, goes
+ * to the cell it stood in before it is taken away: on no button, so that Enter pressed again
+ * does nothing, and still in the table, so that the rows hold still and Tab goes on from there.
+ */
+watch(devices, (now) => {
+  const cell = document.activeElement?.closest('.traffic__lift')?.closest<HTMLElement>('.traffic__throttle')
+  if (cell && now.get(cell.dataset.mac ?? '')?.held === undefined) {
+    cell.focus({ preventScroll: true })
+  }
+})
 /** What a device is called where there is room for one word: its name, or else its hardware address. */
 const called = (device: DeviceRow) => (device.named ? device.name : device.mac)
 const percent = (share: number) => `${Math.round(share * 100)}%`
@@ -243,22 +254,35 @@ function letGo(mac: string): void {
               <OfoMeter :value="mbit(deviceOf(row).upBps)" :share="deviceOf(row).upShare" :label="`${percent(deviceOf(row).upShare ?? 0)} of the line’s upload`" />
             </template>
             <template #cell-throttle="{ row }">
-              <!-- With no speed for the line there is nothing to hold a device to; one held from
-                   before shows what it was held to, and can only be let go. -->
-              <div v-if="canThrottle || deviceOf(row).held" class="traffic__do">
-                <OfoSegmented
-                  small
-                  :label="`Throttle ${called(deviceOf(row))} to a share of the line`"
-                  :options="SHARE_OPTIONS"
-                  :model-value="deviceOf(row).held ? String(deviceOf(row).held?.percent) : ''"
-                  :disabled="!canThrottle || busy.has(deviceOf(row).mac)"
-                  @update:model-value="hold(deviceOf(row).mac, $event)"
-                />
-                <OfoButton v-if="deviceOf(row).held" size="sm" variant="ghost" :disabled="busy.has(deviceOf(row).mac)" @click="letGo(deviceOf(row).mac)">Lift</OfoButton>
-              </div>
-              <div v-if="deviceOf(row).held" class="traffic__held ofo-muted">{{ deviceOf(row).held?.says }}</div>
-              <div v-if="refused.has(deviceOf(row).mac)" class="traffic__refused ofo-field--error">
-                <span class="ofo-field__help" role="alert">{{ refused.get(deviceOf(row).mac) }}</span>
+              <div class="traffic__throttle" tabindex="-1" :data-mac="deviceOf(row).mac">
+                <!-- With no speed for the line there is nothing to hold a device to; one held from
+                     before shows what it was held to, and can only be let go. While the router is
+                     asked the row's controls say they are waiting and are not `disabled`, which
+                     would drop the focus of a key that pressed one. -->
+                <div v-if="canThrottle || deviceOf(row).held" class="traffic__do">
+                  <OfoSegmented
+                    small
+                    :label="`Throttle ${called(deviceOf(row))} to a share of the line`"
+                    :options="SHARE_OPTIONS"
+                    :model-value="deviceOf(row).held ? String(deviceOf(row).held?.percent) : ''"
+                    :disabled="!canThrottle"
+                    :busy="busy.has(deviceOf(row).mac)"
+                    @update:model-value="hold(deviceOf(row).mac, $event)"
+                  />
+                  <OfoButton
+                    v-if="deviceOf(row).held"
+                    class="traffic__lift"
+                    size="sm"
+                    variant="ghost"
+                    :aria-disabled="busy.has(deviceOf(row).mac) ? 'true' : undefined"
+                    @click="letGo(deviceOf(row).mac)"
+                    >Lift</OfoButton
+                  >
+                </div>
+                <div v-if="deviceOf(row).held" class="traffic__held ofo-muted">{{ deviceOf(row).held?.says }}</div>
+                <div v-if="refused.has(deviceOf(row).mac)" class="traffic__refused ofo-field--error">
+                  <span class="ofo-field__help" role="alert">{{ refused.get(deviceOf(row).mac) }}</span>
+                </div>
               </div>
             </template>
             <template #empty>

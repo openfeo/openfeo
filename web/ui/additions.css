@@ -98,4 +98,4 @@
    it cannot be clicked: what the last click asked for is still under way. */
 .ofo-seg--sm { padding: 2px; }
 .ofo-seg--sm button { height: 24px; padding: 0 var(--space-2); font-size: 12px; }
-.ofo-seg button:disabled { cursor: default; opacity: 0.6; }
+.ofo-seg button:disabled, .ofo-seg button[aria-disabled="true"] { cursor: default; opacity: 0.6; }

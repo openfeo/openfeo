@@ -8,17 +8,27 @@
 // In a table's row it is also a set of things to do to that row (hold a device to one of four
 // shares): every click is said, the pressed option's too, since doing the same again is
 // something a person may mean; and with `modelValue` '' nothing is pressed.
-defineProps<{
+const props = defineProps<{
   /** What the choice is of, for assistive tech. */
   label: string
   options: { value: string; label: string; count?: number }[]
   modelValue: string
   /** A size that fits a table's row. */
   small?: boolean
-  /** Shown, pressed as it is, and not clickable: while what a click asked for is under way. */
+  /** Shown, pressed as it is, and not clickable: there is nothing to choose for now. */
   disabled?: boolean
+  /**
+   * What a click asked for is under way: shown as `disabled` is, and a click says nothing. The
+   * buttons are not `disabled`, which would drop the focus of whoever pressed one with a key.
+   */
+  busy?: boolean
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
+function choose(value: string): void {
+  if (!props.busy) {
+    emit('update:modelValue', value)
+  }
+}
 </script>
 
 <template>
@@ -28,8 +38,9 @@ const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
       :key="option.value"
       type="button"
       :disabled="disabled"
+      :aria-disabled="busy ? 'true' : undefined"
       :aria-pressed="option.value === modelValue ? 'true' : 'false'"
-      @click="emit('update:modelValue', option.value)"
+      @click="choose(option.value)"
     >
       {{ option.label }}<span v-if="option.count !== undefined" class="ofo-tabs__count">{{ option.count }}</span>
     </button>
